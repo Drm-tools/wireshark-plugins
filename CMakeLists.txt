@@ -19,9 +19,11 @@ find_package(Wireshark CONFIG REQUIRED)
 
 # Wireshark's public headers include GLib's. Some installations do not
 # propagate GLib's include directories through the exported epan target,
-# so find GLib explicitly via pkg-config and link it to both plugins.
+# so query GLib via pkg-config and apply its compile options (include
+# directories plus any other cflags such as -pthread or -D defines) and
+# libraries to both plugins below.
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(GLIB2 REQUIRED IMPORTED_TARGET glib-2.0)
+pkg_check_modules(GLIB2 REQUIRED glib-2.0)
 
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
 	set(CMAKE_INSTALL_PREFIX "${Wireshark_INSTALL_PREFIX}"
@@ -69,6 +71,17 @@ add_library(mot MODULE
 )
 set_target_properties(mot PROPERTIES PREFIX "" DEFINE_SYMBOL "")
 target_link_libraries(mot epan)
+
+# Apply GLib's pkg-config header options and libraries to both plugins.
+#   GLIB2_INCLUDE_DIRS   - the -I part of `pkg-config --cflags glib-2.0`
+#   GLIB2_CFLAGS_OTHER   - the remaining cflags (non -I flags)
+#   GLIB2_LINK_LIBRARIES - full paths of the libraries to link
+# SYSTEM keeps -Wall -Wextra from flagging warnings inside GLib's headers.
+foreach(_plugin drm-di mot)
+	target_include_directories(${_plugin} SYSTEM PRIVATE ${GLIB2_INCLUDE_DIRS})
+	target_compile_options(${_plugin} PRIVATE ${GLIB2_CFLAGS_OTHER})
+	target_link_libraries(${_plugin} ${GLIB2_LINK_LIBRARIES})
+endforeach()
 
 # Normal installation target to CMAKE_INSTALL_PREFIX (relocatable with
 # DESTDIR or cmake --install). By default CMAKE_INSTALL_PREFIX is configured
