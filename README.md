@@ -153,7 +153,7 @@ with Wireshark 4.7.3 on Manjaro (built with GNU Make rather than Ninja).
 
 ## Disclaimer
 
-Layers above the MSC (such as MOT), the reconfiguration process and the time conversion have not been verified.
+Layers above the MSC (such as MOT), the reconfiguration process and the time conversion have not been verified. Nothing tested with Mode-E.
 
 ## Upgrading from 1.0.0
 
