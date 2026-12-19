@@ -30,6 +30,7 @@
 #include <gmodule.h>
 #include <epan/packet.h>
 #include <epan/prefs.h>
+#include "../wireshark-compat.h"
 #include <string.h>
 #include "packet-drm-di.h"
 #include "drm-data.h"
@@ -37,9 +38,9 @@
 int proto_drm_msc = -1;
 
 static heur_dissector_list_t msc_heur_list = NULL;
-static heur_dissector_list_t msc_audio_heur_list = NULL;
-static heur_dissector_list_t msc_text_heur_list = NULL;
-static heur_dissector_list_t msc_data_heur_list = NULL;
+static heur_dissector_list_t msc_audio_heur_list[4];
+static heur_dissector_list_t msc_text_heur_list[4];
+static heur_dissector_list_t msc_data_heur_list[4];
 
 static int hf_audio[4] = {-1,-1,-1,-1};
 static int hf_text[4] = {-1,-1,-1,-1};
@@ -114,28 +115,30 @@ proto_register_drm_msc (int proto)
   proto_register_field_array (proto, hf, array_length (hf));
 
   /* subdissector code */
-  register_heur_dissector_list("drm-msc", &msc_heur_list);
-  register_heur_dissector_list("drm-msc.str0.audio", &msc_audio_heur_list);
-  register_heur_dissector_list("drm-msc.str1.audio", &msc_audio_heur_list);
-  register_heur_dissector_list("drm-msc.str2.audio", &msc_audio_heur_list);
-  register_heur_dissector_list("drm-msc.str3.audio", &msc_audio_heur_list);
-  register_heur_dissector_list("drm-msc.str0.text", &msc_text_heur_list);
-  register_heur_dissector_list("drm-msc.str1.text", &msc_text_heur_list);
-  register_heur_dissector_list("drm-msc.str2.text", &msc_text_heur_list);
-  register_heur_dissector_list("drm-msc.str3.text", &msc_text_heur_list);
-  register_heur_dissector_list("drm-msc.str0.data", &msc_data_heur_list);
-  register_heur_dissector_list("drm-msc.str1.data", &msc_data_heur_list);
-  register_heur_dissector_list("drm-msc.str2.data", &msc_data_heur_list);
-  register_heur_dissector_list("drm-msc.str3.data", &msc_data_heur_list);
+  msc_heur_list = register_heur_dissector_list("drm-msc", proto);
+  msc_audio_heur_list[0] = register_heur_dissector_list("drm-msc.str0.audio", proto);
+  msc_audio_heur_list[1] = register_heur_dissector_list("drm-msc.str1.audio", proto);
+  msc_audio_heur_list[2] = register_heur_dissector_list("drm-msc.str2.audio", proto);
+  msc_audio_heur_list[3] = register_heur_dissector_list("drm-msc.str3.audio", proto);
+  msc_text_heur_list[0] = register_heur_dissector_list("drm-msc.str0.text", proto);
+  msc_text_heur_list[1] = register_heur_dissector_list("drm-msc.str1.text", proto);
+  msc_text_heur_list[2] = register_heur_dissector_list("drm-msc.str2.text", proto);
+  msc_text_heur_list[3] = register_heur_dissector_list("drm-msc.str3.text", proto);
+  msc_data_heur_list[0] = register_heur_dissector_list("drm-msc.str0.data", proto);
+  msc_data_heur_list[1] = register_heur_dissector_list("drm-msc.str1.data", proto);
+  msc_data_heur_list[2] = register_heur_dissector_list("drm-msc.str2.data", proto);
+  msc_data_heur_list[3] = register_heur_dissector_list("drm-msc.str3.data", proto);
 }
 
 gboolean
 dissect_msc_audio (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
 {
-  drm_data_t *data = (drm_data_t*)pinfo->private_data;
+  drm_data_t *data = drm_get_data(pinfo);
   gint s = data->stream;
   if(s<0 || s>3 || data->stream_data[s].valid==FALSE || data->stream_data[s].audio_not_data==FALSE)
     return FALSE;
+  if(dissector_try_heuristic(msc_audio_heur_list[s], tvb, pinfo, tree, NULL, NULL))
+    return TRUE;
   if (tree) {			/* we are being asked for details */
     proto_tree_add_item (tree, hf_audio[s], tvb, 0, -1, FALSE);
   }
@@ -146,7 +149,7 @@ gboolean
 dissect_msc_text (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
 {
   if (tree) {			/* we are being asked for details */
-    drm_data_t *data = (drm_data_t*)pinfo->private_data;
+    drm_data_t *data = drm_get_data(pinfo);
     gint s = data->stream;
     stream_t *stream_data = &data->stream_data[s];
     if(0<=s && s<=3) {
@@ -154,6 +157,8 @@ dissect_msc_text (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
         return FALSE;
       if(stream_data->text_active==FALSE) 
         return FALSE;
+      if(dissector_try_heuristic(msc_text_heur_list[s], tvb, pinfo, tree, NULL, NULL))
+        return TRUE;
       proto_tree_add_item (tree, hf_text[s], tvb, 0, -1, FALSE);
     } else {
       return FALSE;
@@ -165,14 +170,14 @@ dissect_msc_text (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
 gboolean
 dissect_msc_data (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
 {
-  drm_data_t *data = (drm_data_t*)pinfo->private_data;
+  drm_data_t *data = drm_get_data(pinfo);
   gboolean done;
 
   gint s = data->stream;
   if(s<0 || s>3 || data->stream_data[s].valid==FALSE || data->stream_data[s].audio_not_data==TRUE)
     return FALSE;
 
-  done = dissector_try_heuristic(msc_data_heur_list, tvb, pinfo, tree);
+  done = dissector_try_heuristic(msc_data_heur_list[s], tvb, pinfo, tree, NULL, NULL);
   if(done)
     return TRUE;
 
@@ -186,10 +191,10 @@ static void
 dissect_msc (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, int s)
 {
   /* this allows external sub-dissectors for the msc */
-  gboolean done = dissector_try_heuristic(msc_heur_list, tvb, pinfo, tree);
+  gboolean done = dissector_try_heuristic(msc_heur_list, tvb, pinfo, tree, NULL, NULL);
   if(done)
     return;
-  drm_data_t *data = (drm_data_t*)pinfo->private_data;
+  drm_data_t *data = drm_get_data(pinfo);
   if(data==NULL)
     return;
   data->stream = s;
@@ -236,14 +241,19 @@ dissect_msc3 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
     dissect_msc(tvb, pinfo, tree, 3);
 }
 
+DRM_DISSECTOR_ADAPTER(dissect_msc0)
+DRM_DISSECTOR_ADAPTER(dissect_msc1)
+DRM_DISSECTOR_ADAPTER(dissect_msc2)
+DRM_DISSECTOR_ADAPTER(dissect_msc3)
+
 void
 register_msc_dissectors (int proto)
 {
   static int Initialized = FALSE;
   if (!Initialized) {
-    dissector_add_string("drm-di.tag", "str0", create_dissector_handle (dissect_msc0, proto));
-    dissector_add_string("drm-di.tag", "str1", create_dissector_handle (dissect_msc1, proto));
-    dissector_add_string("drm-di.tag", "str2", create_dissector_handle (dissect_msc2, proto));
-    dissector_add_string("drm-di.tag", "str3", create_dissector_handle (dissect_msc3, proto));
+    dissector_add_string("drm-di.tag", "str0", create_dissector_handle (dissect_msc0_adapter, proto));
+    dissector_add_string("drm-di.tag", "str1", create_dissector_handle (dissect_msc1_adapter, proto));
+    dissector_add_string("drm-di.tag", "str2", create_dissector_handle (dissect_msc2_adapter, proto));
+    dissector_add_string("drm-di.tag", "str3", create_dissector_handle (dissect_msc3_adapter, proto));
   }
 }

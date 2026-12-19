@@ -13,7 +13,7 @@ include(WiresharkPlugin)
 set_module_info(drm_di 0 0 1 0)
 
 set(DISSECTOR_SRC
-	packet-drm_di.c
+	packet-drm-di.c
  packet-drm-fac.c
  packet-drm-msc.c
  packet-drm-sdc.c
