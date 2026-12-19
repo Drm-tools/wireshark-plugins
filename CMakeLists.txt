@@ -17,6 +17,12 @@ project(wireshark-plugins VERSION 1.0.0
 
 find_package(Wireshark CONFIG REQUIRED)
 
+# Wireshark's public headers include GLib's. Some installations do not
+# propagate GLib's include directories through the exported epan target,
+# so find GLib explicitly via pkg-config and link it to both plugins.
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GLIB2 REQUIRED IMPORTED_TARGET glib-2.0)
+
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
 	set(CMAKE_INSTALL_PREFIX "${Wireshark_INSTALL_PREFIX}"
 		CACHE PATH "Installation prefix" FORCE

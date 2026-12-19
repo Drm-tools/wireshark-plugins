@@ -41,7 +41,11 @@ by the DRM packet mode dissector.
   sudo cmake --install <builddir> --component Unspecified Development
   ```
 
-- CMake ≥ 3.16 and a C compiler.
+- CMake ≥ 3.16, a C compiler, and pkg-config.
+- GLib development packages (Wireshark's headers include GLib's):
+  `libglib2.0-dev` on Debian/Ubuntu, `glib2-devel` on Fedora/RHEL.
+  If you hit `gcrypt.h: No such file or directory`, also install
+  `libgcrypt-dev` / `libgcrypt-devel`.
 
 ## Building and installing
 
