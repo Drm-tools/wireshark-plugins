@@ -158,12 +158,64 @@ dissect_di(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
   return tvb_captured_length(tvb);
 }
 
+/* The in-tree DCP-TPL dissector (packet-dcp-etsi.c, dissect_tpl) looks up
+ * each tag item by its *tag name* ("*ptr", "fac_", "sdc_", ...) in the
+ * "dcp-tpl.ptr" table and hands over only that item's value. It never
+ * dispatches on the protocol type carried in the *ptr value ("DMDI",
+ * "RSCI"), so registering those strings there means dissect_di() is never
+ * called. Instead we take over DCP-AF payload type 'T', run Wireshark's own
+ * TPL dissector first (so the generic tag list stays visible), and then run
+ * dissect_di() over the complete tag packet when *ptr says DMDI or RSCI.
+ * DAB EDI ("DETI") and other users of DCP are left alone. */
+static dissector_handle_t tpl_handle;     /* in-tree "dcp-tpl" */
+static dissector_handle_t tpl_drm_handle; /* ours, on "dcp-af.pt" 'T' */
+
+static bool
+tpl_is_drm(tvbuff_t *tvb)
+{
+  unsigned offset = 0;
+  unsigned len = tvb_captured_length(tvb);
+
+  while (offset + 8 <= len) {
+    uint32_t bits = tvb_get_ntohl(tvb, offset + 4);
+    uint32_t bytes = bits / 8 + ((bits % 8) ? 1 : 0);
+    if (tvb_memeql(tvb, offset, (const uint8_t *)"*ptr", 4) == 0) {
+      if (bytes < 4 || offset + 12 > len)
+        return false;
+      return tvb_memeql(tvb, offset + 8, (const uint8_t *)"DMDI", 4) == 0 ||
+             tvb_memeql(tvb, offset + 8, (const uint8_t *)"RSCI", 4) == 0;
+    }
+    if (bytes > len - offset - 8)
+      break;
+    offset += 8 + bytes;
+  }
+  return false;
+}
+
+static int
+dissect_tpl_drm(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
+{
+  if (tpl_handle != NULL)
+    call_dissector_with_data(tpl_handle, tvb, pinfo, tree, data);
+
+  if (tpl_is_drm(tvb))
+    call_dissector_with_data(di_handle, tvb, pinfo, tree, data);
+
+  return tvb_captured_length(tvb);
+}
+
 void
 proto_reg_handoff_drm_di(void)
 {
   di_handle = create_dissector_handle(dissect_di, proto_drm_di);
-  dissector_add_string("dcp-tpl.ptr", "DMDI", di_handle);
-  dissector_add_string("dcp-tpl.ptr", "RSCI", di_handle);
+
+  /* Plugin hand-offs run after the built-in ones, so this replaces the
+   * in-tree 'T' -> "dcp-tpl" entry. Use dissector_add_uint(), not
+   * dissector_change_uint(): the latter is the Decode As API and is undone
+   * when Wireshark resets Decode As entries while loading preferences. */
+  tpl_handle = find_dissector("dcp-tpl");
+  tpl_drm_handle = create_dissector_handle(dissect_tpl_drm, proto_drm_di);
+  dissector_add_uint("dcp-af.pt", 'T', tpl_drm_handle);
 
   /* Named registration so the SDC type 10 element can call the FAC
    * dissector via find_dissector("drm-fac"). */
