@@ -1,6 +1,10 @@
 #ifndef _DRM_DATA_H
 #define _DRM_DATA_H
 
+#include <epan/proto_data.h>
+
+extern int proto_drm_di;
+
 typedef struct _packet_stream_t {
   gboolean data_unit_indicator;
   guint8 application_domain;
@@ -37,5 +41,11 @@ typedef struct _drm_data_t {
   stream_t stream_data[4];
   guint sdc_bytes;
 } drm_data_t;
+
+static inline drm_data_t *
+drm_get_data(packet_info *pinfo)
+{
+  return (drm_data_t *)p_get_proto_data(pinfo->pool, pinfo, proto_drm_di, 0);
+}
 
 #endif

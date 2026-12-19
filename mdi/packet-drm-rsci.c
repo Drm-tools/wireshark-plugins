@@ -32,6 +32,7 @@
 #include <gmodule.h>
 #include <epan/packet.h>
 #include <epan/prefs.h>
+#include "../wireshark-compat.h"
 #include <string.h>
 #include <stdint.h>
 
@@ -718,44 +719,78 @@ dissect_crec (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
    }
 }
 
+DRM_DISSECTOR_ADAPTER(dissect_rpro)
+DRM_DISSECTOR_ADAPTER(dissect_fmjd)
+DRM_DISSECTOR_ADAPTER(dissect_time)
+DRM_DISSECTOR_ADAPTER(dissect_rgps)
+DRM_DISSECTOR_ADAPTER(dissect_rdmo)
+DRM_DISSECTOR_ADAPTER(dissect_rfre)
+DRM_DISSECTOR_ADAPTER(dissect_rdbv)
+DRM_DISSECTOR_ADAPTER(dissect_rinf)
+DRM_DISSECTOR_ADAPTER(dissect_ract)
+DRM_DISSECTOR_ADAPTER(dissect_rsta)
+DRM_DISSECTOR_ADAPTER(dissect_rbw_)
+DRM_DISSECTOR_ADAPTER(dissect_rser)
+DRM_DISSECTOR_ADAPTER(dissect_rtty)
+DRM_DISSECTOR_ADAPTER(dissect_rafs)
+DRM_DISSECTOR_ADAPTER(dissect_reas)
+DRM_DISSECTOR_ADAPTER(dissect_rpil)
+DRM_DISSECTOR_ADAPTER(dissect_rwmf)
+DRM_DISSECTOR_ADAPTER(dissect_rwmm)
+DRM_DISSECTOR_ADAPTER(dissect_rmer)
+DRM_DISSECTOR_ADAPTER(dissect_rbp0)
+DRM_DISSECTOR_ADAPTER(dissect_rbp1)
+DRM_DISSECTOR_ADAPTER(dissect_rbp2)
+DRM_DISSECTOR_ADAPTER(dissect_rbp3)
+DRM_DISSECTOR_ADAPTER(dissect_rdel)
+DRM_DISSECTOR_ADAPTER(dissect_rdop)
+DRM_DISSECTOR_ADAPTER(dissect_rpsd)
+DRM_DISSECTOR_ADAPTER(dissect_cact)
+DRM_DISSECTOR_ADAPTER(dissect_cfre)
+DRM_DISSECTOR_ADAPTER(dissect_cdmo)
+DRM_DISSECTOR_ADAPTER(dissect_cbws)
+DRM_DISSECTOR_ADAPTER(dissect_cbwg)
+DRM_DISSECTOR_ADAPTER(dissect_cser)
+DRM_DISSECTOR_ADAPTER(dissect_crec)
+
 void
 register_rsci_dissectors (int proto)
 {
   static int Initialized = FALSE;
   if (!Initialized) {
-    dissector_add_string("drm-di.tag", "rpro", create_dissector_handle (dissect_rpro, proto));
-    dissector_add_string("drm-di.tag", "fmjd", create_dissector_handle (dissect_fmjd, proto));
-    dissector_add_string("drm-di.tag", "time", create_dissector_handle (dissect_time, proto));
-    dissector_add_string("drm-di.tag", "rgps", create_dissector_handle (dissect_rgps, proto));
-    dissector_add_string("drm-di.tag", "rdmo", create_dissector_handle (dissect_rdmo, proto));
-    dissector_add_string("drm-di.tag", "rfre", create_dissector_handle (dissect_rfre, proto));
-    dissector_add_string("drm-di.tag", "rdbv", create_dissector_handle (dissect_rdbv, proto));
-    dissector_add_string("drm-di.tag", "rinf", create_dissector_handle (dissect_rinf, proto));
-    dissector_add_string("drm-di.tag", "ract", create_dissector_handle (dissect_ract, proto));
-    dissector_add_string("drm-di.tag", "rsta", create_dissector_handle (dissect_rsta, proto));
-    dissector_add_string("drm-di.tag", "rbw_", create_dissector_handle (dissect_rbw_, proto));
-    dissector_add_string("drm-di.tag", "rser", create_dissector_handle (dissect_rser, proto));
-    dissector_add_string("drm-di.tag", "rtty", create_dissector_handle (dissect_rtty, proto));
-    dissector_add_string("drm-di.tag", "rafs", create_dissector_handle (dissect_rafs, proto));
-    dissector_add_string("drm-di.tag", "reas", create_dissector_handle (dissect_reas, proto));
-    dissector_add_string("drm-di.tag", "rpil", create_dissector_handle (dissect_rpil, proto));
-    dissector_add_string("drm-di.tag", "rwmf", create_dissector_handle (dissect_rwmf, proto));
-    dissector_add_string("drm-di.tag", "rwmm", create_dissector_handle (dissect_rwmm, proto));
-    dissector_add_string("drm-di.tag", "rmer", create_dissector_handle (dissect_rmer, proto));
-    dissector_add_string("drm-di.tag", "rbp0", create_dissector_handle (dissect_rbp0, proto));
-    dissector_add_string("drm-di.tag", "rbp1", create_dissector_handle (dissect_rbp1, proto));
-    dissector_add_string("drm-di.tag", "rbp2", create_dissector_handle (dissect_rbp2, proto));
-    dissector_add_string("drm-di.tag", "rbp3", create_dissector_handle (dissect_rbp3, proto));
-    dissector_add_string("drm-di.tag", "rdel", create_dissector_handle (dissect_rdel, proto));
-    dissector_add_string("drm-di.tag", "rdop", create_dissector_handle (dissect_rdop, proto));
-    dissector_add_string("drm-di.tag", "rpsd", create_dissector_handle (dissect_rpsd, proto));
-    dissector_add_string("drm-di.tag", "cact", create_dissector_handle (dissect_cact, proto));
-    dissector_add_string("drm-di.tag", "cfre", create_dissector_handle (dissect_cfre, proto));
-    dissector_add_string("drm-di.tag", "cdmo", create_dissector_handle (dissect_cdmo, proto));
-    dissector_add_string("drm-di.tag", "cbws", create_dissector_handle (dissect_cbws, proto));
-    dissector_add_string("drm-di.tag", "cbwg", create_dissector_handle (dissect_cbwg, proto));
-    dissector_add_string("drm-di.tag", "cser", create_dissector_handle (dissect_cser, proto));
-    dissector_add_string("drm-di.tag", "crec", create_dissector_handle (dissect_crec, proto));
+    dissector_add_string("drm-di.tag", "rpro", create_dissector_handle (dissect_rpro_adapter, proto));
+    dissector_add_string("drm-di.tag", "fmjd", create_dissector_handle (dissect_fmjd_adapter, proto));
+    dissector_add_string("drm-di.tag", "time", create_dissector_handle (dissect_time_adapter, proto));
+    dissector_add_string("drm-di.tag", "rgps", create_dissector_handle (dissect_rgps_adapter, proto));
+    dissector_add_string("drm-di.tag", "rdmo", create_dissector_handle (dissect_rdmo_adapter, proto));
+    dissector_add_string("drm-di.tag", "rfre", create_dissector_handle (dissect_rfre_adapter, proto));
+    dissector_add_string("drm-di.tag", "rdbv", create_dissector_handle (dissect_rdbv_adapter, proto));
+    dissector_add_string("drm-di.tag", "rinf", create_dissector_handle (dissect_rinf_adapter, proto));
+    dissector_add_string("drm-di.tag", "ract", create_dissector_handle (dissect_ract_adapter, proto));
+    dissector_add_string("drm-di.tag", "rsta", create_dissector_handle (dissect_rsta_adapter, proto));
+    dissector_add_string("drm-di.tag", "rbw_", create_dissector_handle (dissect_rbw__adapter, proto));
+    dissector_add_string("drm-di.tag", "rser", create_dissector_handle (dissect_rser_adapter, proto));
+    dissector_add_string("drm-di.tag", "rtty", create_dissector_handle (dissect_rtty_adapter, proto));
+    dissector_add_string("drm-di.tag", "rafs", create_dissector_handle (dissect_rafs_adapter, proto));
+    dissector_add_string("drm-di.tag", "reas", create_dissector_handle (dissect_reas_adapter, proto));
+    dissector_add_string("drm-di.tag", "rpil", create_dissector_handle (dissect_rpil_adapter, proto));
+    dissector_add_string("drm-di.tag", "rwmf", create_dissector_handle (dissect_rwmf_adapter, proto));
+    dissector_add_string("drm-di.tag", "rwmm", create_dissector_handle (dissect_rwmm_adapter, proto));
+    dissector_add_string("drm-di.tag", "rmer", create_dissector_handle (dissect_rmer_adapter, proto));
+    dissector_add_string("drm-di.tag", "rbp0", create_dissector_handle (dissect_rbp0_adapter, proto));
+    dissector_add_string("drm-di.tag", "rbp1", create_dissector_handle (dissect_rbp1_adapter, proto));
+    dissector_add_string("drm-di.tag", "rbp2", create_dissector_handle (dissect_rbp2_adapter, proto));
+    dissector_add_string("drm-di.tag", "rbp3", create_dissector_handle (dissect_rbp3_adapter, proto));
+    dissector_add_string("drm-di.tag", "rdel", create_dissector_handle (dissect_rdel_adapter, proto));
+    dissector_add_string("drm-di.tag", "rdop", create_dissector_handle (dissect_rdop_adapter, proto));
+    dissector_add_string("drm-di.tag", "rpsd", create_dissector_handle (dissect_rpsd_adapter, proto));
+    dissector_add_string("drm-di.tag", "cact", create_dissector_handle (dissect_cact_adapter, proto));
+    dissector_add_string("drm-di.tag", "cfre", create_dissector_handle (dissect_cfre_adapter, proto));
+    dissector_add_string("drm-di.tag", "cdmo", create_dissector_handle (dissect_cdmo_adapter, proto));
+    dissector_add_string("drm-di.tag", "cbws", create_dissector_handle (dissect_cbws_adapter, proto));
+    dissector_add_string("drm-di.tag", "cbwg", create_dissector_handle (dissect_cbwg_adapter, proto));
+    dissector_add_string("drm-di.tag", "cser", create_dissector_handle (dissect_cser_adapter, proto));
+    dissector_add_string("drm-di.tag", "crec", create_dissector_handle (dissect_crec_adapter, proto));
   }
 }
 

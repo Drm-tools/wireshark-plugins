@@ -35,7 +35,11 @@
 #include <epan/packet.h>
 #include <epan/prefs.h>
 #include <epan/conversation.h>
+#include <epan/wmem_scopes.h>
+#include <stdio.h>
 #include <string.h>
+#include <time.h>
+#include "../wireshark-compat.h"
 #include "packet-drm-di.h"
 #include "drm-data.h"
 
@@ -52,10 +56,12 @@ void register_rsci_dissectors(int);
 void dissect_fac (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree);
 /* forward reference */
 static void dissect_di (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree);
+static int dissect_di_adapter(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_);
 
 static dissector_table_t di_dissector_table;
 
 int proto_drm_di = -1;
+int hf_drm_text = -1;
 
 static dissector_handle_t di_handle;
 static dissector_handle_t fac_handle;
@@ -88,9 +94,8 @@ dissect_di (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
   proto_item *ti = NULL;
 
   conversation_t *conversation;
-  void* old_data;
   drm_data_t *data;
-  drm_data_t data2;
+  drm_data_t data2 = { 0 };
 
   /* look up the conversation */
 
@@ -107,10 +112,7 @@ dissect_di (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
 
     /* new conversation create local data structure */
 
-    data = malloc(sizeof(drm_data_t));
-
-    /*** add your code here to setup the new data structure ***/
-	memset(data, 0, sizeof(drm_data_t));
+    data = wmem_new0(wmem_file_scope(), drm_data_t);
 
     /* create the conversation with your data pointer  */
 
@@ -122,8 +124,7 @@ dissect_di (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
   }
 
   pinfo->current_proto = "DRM-DI";
-  old_data = pinfo->private_data;
-  pinfo->private_data = data;
+  p_set_proto_data(pinfo->pool, pinfo, proto_drm_di, 0, data);
 
   /* Clear out stuff in the info column */
   if (check_col (pinfo->cinfo, COL_INFO)) {
@@ -181,7 +182,7 @@ dissect_di (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
         sprintf(s, "tist %04d-%02d-%02dT%02d:%02d:%02d.%dZ",
 		ts.tm_year+1900, ts.tm_mon+1, ts.tm_mday,
 		ts.tm_hour, ts.tm_min, ts.tm_sec, data->tist.nsecs);
-	proto_tree_add_text(di_tree, tvb, 0, -1, s);
+	proto_tree_add_text(di_tree, tvb, 0, -1, "%s", s);
       }
     } else if(strcmp(tag, "dlfc")==0) {
       if(di_tree) {
@@ -191,14 +192,27 @@ dissect_di (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
 	  gboolean dissected;
   	  tvbuff_t *next_tvb = NULL;
       next_tvb = tvb_new_subset (tvb, offset, bytes, bytes);
-      dissected = dissector_try_string(di_dissector_table, tag, next_tvb, pinfo, di_tree);
+      dissected = dissector_try_string(di_dissector_table, tag, next_tvb, pinfo, di_tree, NULL);
       if(di_tree && !dissected) {
           proto_tree_add_text(di_tree, tvb, offset, bytes, "%s", tag);
       }
     }
     offset += bytes;
   }
-  pinfo->private_data = old_data;
+}
+
+static int
+dissect_di_adapter(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
+{
+  dissect_di(tvb, pinfo, tree);
+  return tvb_captured_length(tvb);
+}
+
+static int
+dissect_fac_adapter(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
+{
+  dissect_fac(tvb, pinfo, tree);
+  return tvb_captured_length(tvb);
 }
 
 void
@@ -206,10 +220,10 @@ proto_reg_handoff_drm_di (void)
 {
   static int Initialized = FALSE;
   if (!Initialized) {
-    di_handle = create_dissector_handle (dissect_di, proto_drm_di);
+    di_handle = create_dissector_handle (dissect_di_adapter, proto_drm_di);
     dissector_add_string("dcp-tpl.ptr", "DMDI", di_handle);
     dissector_add_string("dcp-tpl.ptr", "RSCI", di_handle);
-    fac_handle = create_dissector_handle (dissect_fac, proto_drm_di);
+    fac_handle = create_dissector_handle (dissect_fac_adapter, proto_drm_di);
     dissector_add_string("drm-di.tag", "fac_", fac_handle);
 	register_sdc_dissectors(proto_drm_di);
 	register_msc_dissectors(proto_drm_di);
@@ -221,6 +235,11 @@ void
 proto_register_drm_di (void)
 {
   static hf_register_info hf[] = {
+      {&hf_drm_text,
+       {"DRM detail", "drm-di.detail",
+        FT_NONE, BASE_NONE, NULL, 0,
+        "Additional DRM dissection details", HFILL}
+       },
     {&hf_di_tlv,
      {"tag", "drm-di.tlv",
       FT_BYTES, BASE_HEX, NULL, 0,
@@ -273,7 +292,8 @@ proto_register_drm_di (void)
   proto_register_subtree_array (ett, array_length (ett));
 
   /* subdissector code */
-  di_dissector_table = register_dissector_table("drm-di.tag", "DI Tag Packet", FT_STRING, BASE_NONE);
+  di_dissector_table = register_dissector_table("drm-di.tag", "DI Tag Packet",
+      proto_drm_di, FT_STRING, STRING_CASE_SENSITIVE);
 
   proto_register_drm_fac (proto_drm_di);
   proto_register_drm_sdc (proto_drm_di);

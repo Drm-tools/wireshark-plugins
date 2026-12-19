@@ -28,8 +28,9 @@
 #endif
 
 #include <gmodule.h>
-#include <epan/emem.h>
+#include <epan/wmem_scopes.h>
 #include <epan/prefs.h>
+#include "../wireshark-compat.h"
 #include "crcdrm.h"
 #include <string.h>
 #include "packet-drm-di.h"
@@ -39,7 +40,7 @@
 int proto_drm_packet_mode = -1;
 
 gboolean
-dissect_msc_packet_data (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree);
+dissect_msc_packet_data (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void *data _U_);
 
 struct packet_data_t {
 	int seq_no;
@@ -85,10 +86,10 @@ proto_reg_handoff_drm_packet_mode (void)
 {
   static int Initialized = FALSE;
   if (!Initialized) {
-	heur_dissector_add("drm-msc.str0.data", dissect_msc_packet_data, proto_drm_packet_mode);
-	heur_dissector_add("drm-msc.str1.data", dissect_msc_packet_data, proto_drm_packet_mode);
-	heur_dissector_add("drm-msc.str2.data", dissect_msc_packet_data, proto_drm_packet_mode);
-	heur_dissector_add("drm-msc.str3.data", dissect_msc_packet_data, proto_drm_packet_mode);
+	heur_dissector_add("drm-msc.str0.data", dissect_msc_packet_data, "DRM Packet Mode", "drm_packet_mode_str0", proto_drm_packet_mode, HEURISTIC_ENABLE);
+	heur_dissector_add("drm-msc.str1.data", dissect_msc_packet_data, "DRM Packet Mode", "drm_packet_mode_str1", proto_drm_packet_mode, HEURISTIC_ENABLE);
+	heur_dissector_add("drm-msc.str2.data", dissect_msc_packet_data, "DRM Packet Mode", "drm_packet_mode_str2", proto_drm_packet_mode, HEURISTIC_ENABLE);
+	heur_dissector_add("drm-msc.str3.data", dissect_msc_packet_data, "DRM Packet Mode", "drm_packet_mode_str3", proto_drm_packet_mode, HEURISTIC_ENABLE);
 	Initialized = TRUE;
   }
 }
@@ -161,7 +162,7 @@ proto_register_drm_packet_mode (void)
 
   /* subdissector code */
 
-  register_heur_dissector_list("drm-packet-mode", &msc_packet_heur_list);
+  msc_packet_heur_list = register_heur_dissector_list("drm-packet-mode", proto_drm_packet_mode);
 
 }
 
@@ -207,7 +208,7 @@ static void dissect_one_packet (tvbuff_t * tvb, packet_info * pinfo,
  struct packet_stream_data_t *pd, guint packet_no,
  proto_tree * tree)
 {
-  drm_data_t *data = (drm_data_t*)pinfo->private_data;
+  drm_data_t *data = drm_get_data(pinfo);
   gint s = data->stream;
   stream_t *stream_data = &data->stream_data[s];
   guint8 header = tvb_get_guint8 (tvb, 0);
@@ -301,7 +302,7 @@ static void dissect_one_packet (tvbuff_t * tvb, packet_info * pinfo,
 		    if(last) {
 			  if(reassembler_ready(r)) {
 			    du_size = reassembler_reassembled_size(r);
-			    du = se_alloc(du_size);
+			    du = wmem_alloc(wmem_file_scope(), du_size);
 			    (void)reassembler_reassemble(r, du, du_size);
 			    reassembler_delete(r);
 			    reassembler_object[s][id]=NULL;
@@ -331,8 +332,8 @@ static void dissect_one_packet (tvbuff_t * tvb, packet_info * pinfo,
       ptree = tree->parent->parent;
     else
       ptree = NULL;
-	pinfo->circuit_id = s << 2 & id;
-    dissected = dissector_try_heuristic(msc_packet_heur_list, new_tvb, pinfo, ptree);
+    dissected = dissector_try_heuristic(msc_packet_heur_list, new_tvb, pinfo, ptree,
+        NULL, GUINT_TO_POINTER((s << 2) | id));
 	if(!dissected)
       proto_tree_add_text (ptree, new_tvb, 0, -1,
 	 		 "new DU len %d stream %d packet_id %d",
@@ -341,14 +342,14 @@ static void dissect_one_packet (tvbuff_t * tvb, packet_info * pinfo,
 }
 
 gboolean
-dissect_msc_packet_data (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
+dissect_msc_packet_data (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void *heur_data _U_)
 {
   int packet_len;
   guint offset = 0;
   guint packet_no = 0;
   proto_item *ti = NULL;
   proto_tree *packet_tree = NULL;
-  drm_data_t *data = (drm_data_t*)pinfo->private_data;
+  drm_data_t *data = drm_get_data(pinfo);
   gint s = data->stream;
   if(s<0 || s>3 || data->stream_data[s].valid==FALSE || data->stream_data[s].audio_not_data==TRUE)
     return FALSE;
@@ -359,9 +360,9 @@ dissect_msc_packet_data (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
       ti = proto_tree_add_text(tree, tvb, 0, -1, "DRM data in stream %d", s);
       packet_tree = proto_item_add_subtree (ti, ett_msc_data);
   }
-  struct packet_frame_data_t *pd = p_get_proto_data(pinfo->fd, proto_drm_packet_mode);
+  struct packet_frame_data_t *pd = p_get_proto_data(wmem_file_scope(), pinfo, proto_drm_packet_mode, 0);
   if(pd==NULL) {
-    pd = (struct packet_frame_data_t*)se_alloc0(sizeof(struct packet_frame_data_t));
+    pd = wmem_new0(wmem_file_scope(), struct packet_frame_data_t);
   }
   packet_len = data->stream_data[s].packet_length+3;
   if (tree)
@@ -373,6 +374,6 @@ dissect_msc_packet_data (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
     packet_no++;
   }
   pd->stream[s].visited = TRUE;
-  p_add_proto_data(pinfo->fd, proto_drm_packet_mode, pd);
+  p_set_proto_data(wmem_file_scope(), pinfo, proto_drm_packet_mode, 0, pd);
   return TRUE;
 }

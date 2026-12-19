@@ -30,13 +30,14 @@
 #include <gmodule.h>
 #include <epan/packet.h>
 #include <epan/prefs.h>
-#include <epan/reassemble.h>
+#define hf_drm_text hf_mot_text
+#include "../wireshark-compat.h"
 #include <string.h>
 
 /* forward reference */
 void proto_register_mot ();
 void proto_reg_handoff_mot ();
-static gboolean dissect_mot (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree);
+static gboolean dissect_mot (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void *data _U_);
 static gboolean dissect_data_group (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree);
 //static gboolean dissect_data_group_type_6 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree);
 
@@ -46,23 +47,11 @@ G_MODULE_EXPORT const gchar version[] = "0.2";
 #endif
 
 static int proto_mot = -1;
-static int hf_mot_fragments = -1;
-static int hf_mot_fragment = -1;
-static int hf_mot_fragment_overlap = -1;
-static int hf_mot_fragment_overlap_conflicts = -1;
-static int hf_mot_fragment_multiple_tails = -1;
-static int hf_mot_fragment_too_long_fragment = -1;
-static int hf_mot_fragment_error = -1;
-static int hf_mot_reassembled_in = -1;
+int hf_drm_text = -1;
 
 /* Initialize the subtree pointers */
 static gint ett_mot = -1;
-static gint ett_mot_fragment = -1;
-static gint ett_mot_fragments = -1;
 static gint ett_mot_payload = -1;
-
-static GHashTable *mot_fragment_table = NULL;
-static GHashTable *mot_reassembled_table = NULL;
 
 #ifndef ENABLE_STATIC
 /** Register the protocol this plugin dissects. Details follow
@@ -86,34 +75,6 @@ plugin_reg_handoff (void)
   proto_reg_handoff_mot ();
 }
 #endif
-
-static const fragment_items mot_frag_items = {
-/* Fragment subtrees */
-  &ett_mot_fragment,
-  &ett_mot_fragments,
-/* Fragment fields */
-  &hf_mot_fragments,
-  &hf_mot_fragment,
-  &hf_mot_fragment_overlap,
-  &hf_mot_fragment_overlap_conflicts,
-  &hf_mot_fragment_multiple_tails,
-  &hf_mot_fragment_too_long_fragment,
-  &hf_mot_fragment_error,
-/* Reassembled in field */
-  &hf_mot_reassembled_in,
-/* Tag */
-  "Message fragments"
-};
-
-/** initialise the MOT protocol. Details follow
- *  here.
- */
-static void
-mot_init_protocol(void)
-{
-  fragment_table_init (&mot_fragment_table);
-  reassembled_table_init (&mot_reassembled_table);
-}
 
 static int hf_ext_flag = -1;
 static int hf_crc_flag = -1;
@@ -144,8 +105,12 @@ static int hf_seg_size = -1;
 void
 proto_register_mot (void)
 {
-  module_t *mot_module;
   static hf_register_info hf_mot[] = {
+    {&hf_drm_text,
+     {"MOT detail", "mot.detail",
+      FT_NONE, BASE_NONE, NULL, 0,
+      "Additional MOT dissection details", HFILL}
+     },
     {&hf_ext_flag,
      {"Extension Flag", "mot.dg.extflag",
       FT_BOOLEAN, BASE_NONE, NULL, 0x80,
@@ -276,8 +241,6 @@ proto_register_mot (void)
 /* Setup protocol subtree array */
   static gint *ett[] = {
     &ett_mot,
-    &ett_mot_fragment,
-    &ett_mot_fragments,
     &ett_mot_payload
   };
 
@@ -287,14 +250,9 @@ proto_register_mot (void)
 	   "mot"	/* abbrev */
       );
   }
-  mot_module = prefs_register_protocol (proto_mot, proto_reg_handoff_mot);
+  prefs_register_protocol (proto_mot, proto_reg_handoff_mot);
   proto_register_field_array (proto_mot, hf_mot, array_length (hf_mot));
   proto_register_subtree_array (ett, array_length (ett));
-
-  /* subdissector code */
-
-
-  register_init_routine(mot_init_protocol);
 
 }
 
@@ -303,7 +261,7 @@ proto_reg_handoff_mot (void)
 {
   static int Initialized = FALSE;
   if (!Initialized) {
-	heur_dissector_add("drm-packet-mode", dissect_mot, proto_mot);
+	heur_dissector_add("drm-packet-mode", dissect_mot, "MOT", "mot", proto_mot, HEURISTIC_ENABLE);
 	Initialized = TRUE;
    }
 }
@@ -496,7 +454,7 @@ dissect_data_group (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
 }
 
 static gboolean
-dissect_mot (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
+dissect_mot (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void *data _U_)
 {
   proto_tree *mot_tree = NULL;
   if (tree) {			/* we are being asked for details */

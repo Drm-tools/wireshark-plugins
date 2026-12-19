@@ -31,6 +31,8 @@
 #include <gmodule.h>
 #include <epan/packet.h>
 #include <epan/prefs.h>
+#include <epan/to_str.h>
+#include "../wireshark-compat.h"
 #include <string.h>
 #include "crcdrm.h"
 #include "drm-data.h"
@@ -392,7 +394,7 @@ proto_register_drm_sdc (int proto)
   proto_register_subtree_array (ett, array_length (ett));
   /* subdissector code */
   sdc_dissector_table = register_dissector_table("drm-sdc.type",
-	    "SDC Element Type", FT_UINT8, BASE_DEC);
+	    "SDC Element Type", proto_drm_sdc, FT_UINT8, BASE_DEC);
 }
 
 static void
@@ -406,7 +408,7 @@ dissect_sdc (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
   const guint8 *crc_buf;
   unsigned long c;
   gint crcp = len-2;
-  drm_data_t *data = (drm_data_t*)pinfo->private_data;
+  drm_data_t *data = drm_get_data(pinfo);
 
   if(len==0) /* in the RSCI, sdc_ can be empty when rx not synced */
   {
@@ -444,7 +446,7 @@ dissect_sdc (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
       break;
     bytes += 1; /* SDC length is weird because data field is n bytes + 4 bits */
     next_tvb = tvb_new_subset (tvb, offset, bytes, bytes);
-    dissected = dissector_try_port(sdc_dissector_table, type, next_tvb, pinfo, sdc_tree);
+    dissected = dissector_try_uint(sdc_dissector_table, type, next_tvb, pinfo, sdc_tree);
     if(dissected == FALSE) {
       if(tree) {
         proto_tree_add_text (sdc_tree, tvb, offset, bytes, "Type %d", type);
@@ -493,7 +495,7 @@ dissect_type0 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
   if(tree) {
     guint len = tvb_length(tvb);
     guint i, streams;
-    drm_data_t *data = (drm_data_t*)pinfo->private_data;
+    drm_data_t *data = drm_get_data(pinfo);
     guint8 version = 0;
 	if(len==0)
 	  return;
@@ -528,7 +530,6 @@ dissect_type1 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
     char *label = (char*)tvb_get_string(tvb, 1, tvb_length(tvb)-1);
     proto_tree_add_string_format(tree, hf_sdc_label, tvb, 1, -1, label,
     "Type 1: label for service %d: %s", id>>2, label);
-    g_free(label);
   }
 }
 
@@ -538,7 +539,7 @@ dissect_type2 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
   proto_tree *sub_tree = NULL;
   proto_item *ti = NULL;
   if(tree) {
-    drm_data_t *data = (drm_data_t*)pinfo->private_data;
+    drm_data_t *data = drm_get_data(pinfo);
     guint8 version = 0;
     if(data) {
       version = data->sdc_bytes & 1;
@@ -570,7 +571,7 @@ dissect_type3 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
   proto_item *ti = NULL;
   guint offset = 0;
   if(tree) {
-    drm_data_t *data = (drm_data_t*)pinfo->private_data;
+    drm_data_t *data = drm_get_data(pinfo);
     guint8 version = 0;
     if(data) {
       version = data->sdc_bytes & 1;
@@ -621,7 +622,7 @@ static void
 dissect_type4 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
 {
   if(tree) {
-    drm_data_t *data = (drm_data_t*)pinfo->private_data;
+    drm_data_t *data = drm_get_data(pinfo);
     guint8 version = 0;
     if(data) {
       version = data->sdc_bytes & 1;
@@ -652,7 +653,7 @@ dissect_type5 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
   guint offset = 0;
   guint8 n = tvb_get_guint8(tvb, 1);
   gboolean packet_mode = (n & 0x80)!=0;
-  drm_data_t *data = (drm_data_t*)pinfo->private_data;
+  drm_data_t *data = drm_get_data(pinfo);
   guint8 version = 0;
   if(data==NULL)
     return;
@@ -757,7 +758,7 @@ dissect_type7 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
   proto_item *ti = NULL;
   guint offset = 0;
   if(tree) {
-    drm_data_t *data = (drm_data_t*)pinfo->private_data;
+    drm_data_t *data = drm_get_data(pinfo);
     guint8 version = 0;
     if(data) {
       version = data->sdc_bytes & 1;
@@ -836,7 +837,7 @@ dissect_type9 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
 {
   proto_tree *sub_tree = NULL;
   proto_item *ti = NULL;
-  drm_data_t *data = (drm_data_t*)pinfo->private_data;
+  drm_data_t *data = drm_get_data(pinfo);
   guint8 version = 0;
   if(data==NULL)
     return;
@@ -879,7 +880,7 @@ dissect_type10 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
   proto_tree *sub_tree = NULL;
   proto_item *ti = NULL;
   if(tree) {
-    drm_data_t *data = (drm_data_t*)pinfo->private_data;
+    drm_data_t *data = drm_get_data(pinfo);
     guint8 version = 0;
     if(data) {
       version = data->sdc_bytes & 1;
@@ -952,7 +953,7 @@ dissect_type11 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
     guint32 system_id = sid & 0x1f;
     guint32 id = sid & 0x1f;
     guint offset = 1;
-    const gchar* sys = match_strval(system_id, system_id_vals);
+    const gchar* sys = val_to_str_const(system_id, system_id_vals, "unknown");
     proto_tree_add_text (sub_tree, tvb, offset, 1,
           "%s network carrying %s service",
           sys,
@@ -1107,8 +1108,6 @@ dissect_type12 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
     proto_tree_add_text (tree, tvb, 0, -1, "Type 12: service %d %s, %s",
     id>>2, lang, cc
     );
-    g_free(lang);
-    g_free(cc);
   }
 }
 
@@ -1128,36 +1127,52 @@ dissect_sdci (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
       proto_item *ti = NULL;
       ti = proto_tree_add_text (tree, tvb, 0, -1, "sdci");
       sdci_tree = proto_item_add_subtree (ti, ett_sdci);
-      drm_data_t *data = (drm_data_t*)pinfo->private_data;
-      pinfo->private_data = 0;
+      drm_data_t *data = drm_get_data(pinfo);
+      p_set_proto_data(pinfo->pool, pinfo, proto_drm_di, 0, NULL);
       dissect_type0(tvb, pinfo, sdci_tree);
-      pinfo->private_data = data;
+      p_set_proto_data(pinfo->pool, pinfo, proto_drm_di, 0, data);
 	}
   }
 }
+
+DRM_DISSECTOR_ADAPTER(dissect_sdc)
+DRM_DISSECTOR_ADAPTER(dissect_sdci)
+DRM_DISSECTOR_ADAPTER(dissect_type0)
+DRM_DISSECTOR_ADAPTER(dissect_type1)
+DRM_DISSECTOR_ADAPTER(dissect_type2)
+DRM_DISSECTOR_ADAPTER(dissect_type3)
+DRM_DISSECTOR_ADAPTER(dissect_type4)
+DRM_DISSECTOR_ADAPTER(dissect_type5)
+DRM_DISSECTOR_ADAPTER(dissect_type6)
+DRM_DISSECTOR_ADAPTER(dissect_type7)
+DRM_DISSECTOR_ADAPTER(dissect_type8)
+DRM_DISSECTOR_ADAPTER(dissect_type9)
+DRM_DISSECTOR_ADAPTER(dissect_type10)
+DRM_DISSECTOR_ADAPTER(dissect_type11)
+DRM_DISSECTOR_ADAPTER(dissect_type12)
 
 void
 register_sdc_dissectors (int proto)
 {
   proto_drm_sdc = proto;
 
-    sdc_handle = create_dissector_handle (dissect_sdc, proto_drm_sdc);
+    sdc_handle = create_dissector_handle (dissect_sdc_adapter, proto_drm_sdc);
     dissector_add_string("drm-di.tag", "sdc_", sdc_handle);
 
-    sdci_handle = create_dissector_handle (dissect_sdci, proto_drm_sdc);
+    sdci_handle = create_dissector_handle (dissect_sdci_adapter, proto_drm_sdc);
     dissector_add_string("drm-di.tag", "sdci", sdci_handle);
 
-    dissector_add("drm-sdc.type", 0, create_dissector_handle (dissect_type0, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 1, create_dissector_handle (dissect_type1, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 2, create_dissector_handle (dissect_type2, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 3, create_dissector_handle (dissect_type3, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 4, create_dissector_handle (dissect_type4, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 5, create_dissector_handle (dissect_type5, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 6, create_dissector_handle (dissect_type6, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 7, create_dissector_handle (dissect_type7, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 8, create_dissector_handle (dissect_type8, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 9, create_dissector_handle (dissect_type9, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 10, create_dissector_handle (dissect_type10, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 11, create_dissector_handle (dissect_type11, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 12, create_dissector_handle (dissect_type12, proto_drm_sdc));
+    dissector_add_uint("drm-sdc.type", 0, create_dissector_handle (dissect_type0_adapter, proto_drm_sdc));
+    dissector_add_uint("drm-sdc.type", 1, create_dissector_handle (dissect_type1_adapter, proto_drm_sdc));
+    dissector_add_uint("drm-sdc.type", 2, create_dissector_handle (dissect_type2_adapter, proto_drm_sdc));
+    dissector_add_uint("drm-sdc.type", 3, create_dissector_handle (dissect_type3_adapter, proto_drm_sdc));
+    dissector_add_uint("drm-sdc.type", 4, create_dissector_handle (dissect_type4_adapter, proto_drm_sdc));
+    dissector_add_uint("drm-sdc.type", 5, create_dissector_handle (dissect_type5_adapter, proto_drm_sdc));
+    dissector_add_uint("drm-sdc.type", 6, create_dissector_handle (dissect_type6_adapter, proto_drm_sdc));
+    dissector_add_uint("drm-sdc.type", 7, create_dissector_handle (dissect_type7_adapter, proto_drm_sdc));
+    dissector_add_uint("drm-sdc.type", 8, create_dissector_handle (dissect_type8_adapter, proto_drm_sdc));
+    dissector_add_uint("drm-sdc.type", 9, create_dissector_handle (dissect_type9_adapter, proto_drm_sdc));
+    dissector_add_uint("drm-sdc.type", 10, create_dissector_handle (dissect_type10_adapter, proto_drm_sdc));
+    dissector_add_uint("drm-sdc.type", 11, create_dissector_handle (dissect_type11_adapter, proto_drm_sdc));
+    dissector_add_uint("drm-sdc.type", 12, create_dissector_handle (dissect_type12_adapter, proto_drm_sdc));
 }

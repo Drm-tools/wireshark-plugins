@@ -31,6 +31,7 @@
 #include <gmodule.h>
 #include <epan/packet.h>
 #include <epan/prefs.h>
+#include "../wireshark-compat.h"
 #include "crcdrm.h"
 #include <string.h>
 #include "drm-data.h"
@@ -387,7 +388,7 @@ dissect_fac (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
     return;
   }
 
-  data = (drm_data_t*)pinfo->private_data;
+  data = drm_get_data(pinfo);
   crc_buf = tvb_get_ptr(tvb, 0, len);
   n = tvb_get_guint8(tvb, 0);
   data->spectral_occupancy = (n>>1)&0x0f;
