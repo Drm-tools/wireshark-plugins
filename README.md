@@ -151,6 +151,10 @@ with Wireshark 4.7.3 on Manjaro (built with GNU Make rather than Ninja).
   mode E, xHE-AAC), TS 102 349 (RSCI) and TS 102 820 (MDI timestamp), a
   real heuristic for MOT, and the regression captures in `tests/`.
 
+## Disclaimer
+
+Layers above the MSC (such as MOT), the reconfiguration process and the time conversion have not been verified.
+
 ## Upgrading from 1.0.0
 
 Some names changed in 1.1.0; saved filters, colouring rules or Enabled
