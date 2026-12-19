@@ -407,6 +407,8 @@ dissect_msc_packet_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
     return false;
   if (sd->packet_length == 0)   /* not a valid packet length (1-255) */
     return false;
+  if (sd->packet_fec)           /* FEC frames (SDC type 14) are not decoded */
+    return false;
 
   ti = proto_tree_add_protocol_format(tree, proto_drm_packet_mode, tvb, 0, -1,
       "DRM data in stream %d", ctx->stream);

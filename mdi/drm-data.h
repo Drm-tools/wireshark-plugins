@@ -29,6 +29,7 @@ typedef struct _stream_t {
   uint8_t coder_field;
   bool packet_mode_indicator;
   uint16_t packet_length;
+  bool packet_fec;            /* SDC type 14: packet stream FEC in use */
   packet_stream_t data_services[4];
 } stream_t;
 

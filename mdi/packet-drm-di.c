@@ -214,8 +214,11 @@ dissect_di(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
        * stop the items after it (the MSC streams, typically) from being
        * dissected. */
       TRY {
+        /* An empty item makes its dissector return 0 even when it has
+         * added an "(not synced)" entry, so only label unknown tags. */
         if (!dissector_try_string_with_data(di_dissector_table, tag, next_tvb,
-                pinfo, di_tree, true, NULL)) {
+                pinfo, di_tree, true, NULL) &&
+            dissector_get_string_handle(di_dissector_table, tag) == NULL) {
           proto_tree_add_protocol_format(di_tree, proto_drm_di, tvb, offset, bytes,
               "%s", tag);
         }
