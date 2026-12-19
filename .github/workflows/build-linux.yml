@@ -24,20 +24,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             build-essential \
+            cmake \
             libglib2.0-dev \
             libwireshark-dev \
             pkg-config
 
       - name: Build MDI and MOT dissectors
         run: |
-          make -C mdi -f Makefile.linux
-          make -C mot
+          cmake -S mdi -B build/mdi -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build/mdi --parallel
+          cmake -S mot -B build/mot -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build/mot --parallel
 
       - name: Upload plugin libraries
         uses: actions/upload-artifact@v4
         with:
           name: wireshark-dissector-plugins-linux
           path: |
-            mdi/drm_di.so
-            mot/mot.so
+            build/mdi/drm_di.so
+            build/mot/mot.so
           if-no-files-found: error
