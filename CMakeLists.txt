@@ -75,8 +75,10 @@ target_link_libraries(drm-di epan)
 # MOT (Multimedia Object Transfer), hooks onto "drm-packet-mode".
 add_library(mot MODULE
 	mot/packet-mot.c
+	mdi/crcdrm.c
 )
 set_target_properties(mot PROPERTIES PREFIX "" DEFINE_SYMBOL "")
+target_include_directories(mot PRIVATE mdi)
 target_link_libraries(mot epan)
 
 # Apply GLib's pkg-config header options and libraries to both plugins.

@@ -8,6 +8,9 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
+ * Ref: ETSI EN 300 401 clause 5.3.3 (MSC data groups),
+ *      ETSI EN 301 234 (MOT)
+ *
  * Hooks as a heuristic dissector onto the "drm-packet-mode" table provided
  * by the DRM packet mode dissector (mdi/packet-drm-packet-mode.c).
  */
@@ -16,27 +19,33 @@
 #include <wireshark.h>
 #include <wsutil/plugins.h>
 #include <epan/packet.h>
-#include <epan/prefs.h>
+#include <epan/expert.h>
 #include <string.h>
+#include "drm-compat.h"
+#include "crcdrm.h"
 
-WS_DLL_PUBLIC_DEF const char plugin_version[] = "1.0.0";
+#ifndef VERSION
+#define VERSION "1.1.0"
+#endif
+
+WS_DLL_PUBLIC_DEF const char plugin_version[] = VERSION;
 WS_DLL_PUBLIC_DEF const int plugin_want_major = WIRESHARK_VERSION_MAJOR;
 WS_DLL_PUBLIC_DEF const int plugin_want_minor = WIRESHARK_VERSION_MINOR;
 
 WS_DLL_PUBLIC void plugin_register(void);
 WS_DLL_PUBLIC uint32_t plugin_describe(void);
 
-/* forward reference */
 void proto_register_mot(void);
 void proto_reg_handoff_mot(void);
 static bool dissect_mot(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data);
-static bool dissect_data_group(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree);
 
 static int proto_mot = -1;
 
 /* Initialize the subtree pointers */
-static gint ett_mot = -1;
-static gint ett_mot_payload = -1;
+static int ett_mot = -1;
+static int ett_mot_dg = -1;
+static int ett_mot_session = -1;
+static int ett_mot_dir = -1;
 
 static int hf_ext_flag = -1;
 static int hf_crc_flag = -1;
@@ -50,6 +59,7 @@ static int hf_seglast = -1;
 static int hf_segnum = -1;
 static int hf_dg_data = -1;
 static int hf_dg_crc = -1;
+static int hf_dg_crc_ok = -1;
 static int hf_uafrfa = -1;
 static int hf_uaftid_flag = -1;
 static int hf_uafli = -1;
@@ -63,6 +73,17 @@ static int hf_dir_segsize = -1;
 static int hf_dir_ext_len = -1;
 static int hf_seg_rep = -1;
 static int hf_seg_size = -1;
+
+static expert_field ei_mot_bad_length = EI_INIT;
+
+static const value_string dg_type_vals[] = {
+	{ 3,	"MOT header" },
+	{ 4,	"MOT body" },
+	{ 5,	"MOT body (scrambled)" },
+	{ 6,	"MOT directory" },
+	{ 7,	"MOT directory (compressed)" },
+	{ 0,	NULL }
+};
 
 void
 plugin_register(void)
@@ -106,7 +127,7 @@ proto_register_mot(void)
      },
     {&hf_data_group_type,
      {"data group type", "mot.dg.type",
-      FT_UINT8, BASE_DEC, NULL, 0x0f,
+      FT_UINT8, BASE_DEC, VALS(dg_type_vals), 0x0f,
       "type of data group", HFILL}
      },
     {&hf_ci,
@@ -169,6 +190,11 @@ proto_register_mot(void)
       FT_UINT16, BASE_HEX, NULL, 0x00,
       "crc field", HFILL}
      },
+    {&hf_dg_crc_ok,
+     {"CRC OK", "mot.dg.crc_ok",
+      FT_BOOLEAN, BASE_NONE, NULL, 0,
+      "CRC OK", HFILL}
+     },
     {&hf_dir_cf,
      {"compression flag", "mot.dir.cf",
       FT_BOOLEAN, 8, NULL, 0x80,
@@ -211,18 +237,28 @@ proto_register_mot(void)
      }
     };
 
-  /* Setup protocol subtree array */
-  static gint *ett[] = {
-    &ett_mot,
-    &ett_mot_payload
+  static ei_register_info ei[] = {
+    { &ei_mot_bad_length,
+      { "mot.bad_length", PI_MALFORMED, PI_ERROR,
+        "Length field does not fit the data group", EXPFILL }}
   };
+
+  /* Setup protocol subtree array */
+  static int *ett[] = {
+    &ett_mot,
+    &ett_mot_dg,
+    &ett_mot_session,
+    &ett_mot_dir
+  };
+  expert_module_t *expert_mot;
 
   proto_mot = proto_register_protocol("Multimedia Object Transfer",
       "MOT", "mot");
 
-  prefs_register_protocol(proto_mot, proto_reg_handoff_mot);
   proto_register_field_array(proto_mot, hf_mot, array_length(hf_mot));
   proto_register_subtree_array(ett, array_length(ett));
+  expert_mot = expert_register_protocol(proto_mot);
+  expert_register_field_array(expert_mot, ei, array_length(ei));
 }
 
 void
@@ -232,14 +268,88 @@ proto_reg_handoff_mot(void)
       "MOT over DRM packet mode", "mot_drm_packet_mode", proto_mot, HEURISTIC_ENABLE);
 }
 
-static int
-dissect_extension_header(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree,
-    guint16 start_offset)
+/* Parsed data group headers (EN 300 401 clause 5.3.3), checked before
+ * anything is added to the tree so the heuristic can say no cleanly. */
+typedef struct {
+  bool extflag, crcflag, segflag, uaflag;
+  uint8_t dgtype, ci, ri;
+  bool last;
+  unsigned segnum;
+  bool has_tid;
+  unsigned tid;
+  unsigned uaf_len;        /* user access field length (li) */
+  unsigned seg_hdr_offset; /* MOT segmentation header */
+  unsigned data_offset;    /* segment data */
+  unsigned data_len;
+  unsigned seg_size;       /* from the segmentation header */
+} mot_dg_t;
+
+static bool
+parse_data_group(tvbuff_t *tvb, packet_info *pinfo, mot_dg_t *dg)
 {
-  guint offset = start_offset;
-  guint8 header = tvb_get_uint8(tvb, offset++);
-  guint8 paramid = header & 0x3f;
-  guint16 datalen = 0;
+  unsigned len = tvb_captured_length(tvb);
+  unsigned offset = 2;
+  uint8_t h0, h1;
+
+  if (len < 2)
+    return false;
+  h0 = tvb_get_uint8(tvb, 0);
+  h1 = tvb_get_uint8(tvb, 1);
+  memset(dg, 0, sizeof(*dg));
+  dg->extflag = (h0 & 0x80) != 0;
+  dg->crcflag = (h0 & 0x40) != 0;
+  dg->segflag = (h0 & 0x20) != 0;
+  dg->uaflag = (h0 & 0x10) != 0;
+  dg->dgtype = h0 & 0x0f;
+  dg->ci = h1 >> 4;
+  dg->ri = h1 & 0x0f;
+
+  /* MOT uses data group types 3-7, always segmented and always with a
+   * transport id in the user access field. */
+  if (dg->dgtype < 3 || dg->dgtype > 7 || !dg->segflag || !dg->uaflag)
+    return false;
+  if (dg->extflag)
+    offset += 2;
+  if (offset + 3 > len)
+    return false;
+  dg->last = (tvb_get_uint8(tvb, offset) & 0x80) != 0;
+  dg->segnum = tvb_get_ntohs(tvb, offset) & 0x7fff;
+  offset += 2;
+  {
+    uint8_t uah = tvb_get_uint8(tvb, offset);
+    dg->has_tid = (uah & 0x10) != 0;
+    dg->uaf_len = uah & 0x0f;
+    if (!dg->has_tid || dg->uaf_len < 2)
+      return false;
+    offset++;
+    if (offset + dg->uaf_len > len)
+      return false;
+    dg->tid = tvb_get_ntohs(tvb, offset);
+    offset += dg->uaf_len;
+  }
+  dg->seg_hdr_offset = offset;
+  if (offset + 2 + (dg->crcflag ? 2u : 0u) > len)
+    return false;
+  dg->seg_size = tvb_get_ntohs(tvb, offset) & 0x1fff;
+  dg->data_offset = offset + 2;
+  dg->data_len = len - dg->data_offset - (dg->crcflag ? 2 : 0);
+
+  if (dg->crcflag) {
+    /* CRC over the whole data group (CCITT, inverted, as DRM packets) */
+    const uint8_t *buf = (const uint8_t *)tvb_memdup(pinfo->pool, tvb, 0, len);
+    return crc_drm((const char *)buf, len, 16, 0x11021, 1) == 0xe2f0;
+  }
+  /* no CRC to go by: the segment size must match */
+  return dg->seg_size == dg->data_len;
+}
+
+static unsigned
+dissect_extension_header(tvbuff_t *tvb, proto_tree *tree, unsigned start_offset)
+{
+  unsigned offset = start_offset;
+  uint8_t header = tvb_get_uint8(tvb, offset++);
+  uint8_t paramid = header & 0x3f;
+  unsigned datalen = 0;
 
   switch (header >> 6) {
     case 0:
@@ -263,20 +373,19 @@ dissect_extension_header(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree
   }
   offset += datalen;
   proto_tree_add_protocol_format(tree, proto_mot, tvb, start_offset, offset - start_offset,
-      "parameter 0x%x with %d byte value", paramid, datalen);
+      "parameter 0x%x with %u byte value", paramid, datalen);
   return offset;
 }
 
+/* Directory header; only segment 0 of a directory starts with it. */
 static void
-dissect_dg6(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
+dissect_dg6(tvbuff_t *tvb, proto_tree *tree)
 {
-  guint offset = 0;
-  guint16 ext_len;
+  unsigned offset = 0;
+  unsigned ext_len, end;
   proto_tree *dir_tree;
-  proto_item *dir_ti = proto_tree_add_protocol_format(tree, proto_mot, tvb, 0, -1,
-      "MOT Directory");
 
-  dir_tree = proto_item_add_subtree(dir_ti, ett_mot);
+  dir_tree = proto_tree_add_subtree(tree, tvb, 0, -1, ett_mot_dir, NULL, "MOT Directory");
   proto_tree_add_item(dir_tree, hf_dir_cf, tvb, offset, 1, ENC_BIG_ENDIAN);
   proto_tree_add_item(dir_tree, hf_dir_size, tvb, offset, 4, ENC_BIG_ENDIAN);
   offset += 4;
@@ -289,40 +398,35 @@ dissect_dg6(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
   proto_tree_add_item(dir_tree, hf_dir_ext_len, tvb, offset, 2, ENC_BIG_ENDIAN);
   ext_len = tvb_get_ntohs(tvb, offset);
   offset += 2;
-  if (ext_len > 0) {
-    guint16 n = offset;
-    offset += ext_len;
-    while (n < offset)
-      n = dissect_extension_header(tvb, pinfo, dir_tree, n);
-  }
+  end = offset + ext_len;
+  while (offset < end)
+    offset = dissect_extension_header(tvb, dir_tree, offset);
 }
 
 static bool
-dissect_data_group(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
+dissect_mot(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
-  guint offset = 0;
-  /* data group header EN 300 401 para 5.3.3.1 */
-  guint8 header0 = tvb_get_uint8(tvb, offset++);
-  gboolean extflag = (header0 >> 7) & 1;
-  gboolean crcflag = (header0 >> 6) & 1;
-  gboolean segflag = (header0 >> 5) & 1;
-  gboolean uaflag = (header0 >> 4) & 1;
-  guint8 dgtype = header0 & 0xf;
-  guint8 header1 = tvb_get_uint8(tvb, offset++);
-  guint8 ci = (header1 >> 4) & 0xf;
-  guint8 ri = header1 & 0xf;
-  tvbuff_t *new_tvb;
-  proto_tree *dg_tree;
-  proto_item *dg_ti;
+  mot_dg_t dg;
+  proto_item *ti, *ci;
+  proto_tree *mot_tree, *dg_tree;
+  unsigned offset = 0;
+  tvbuff_t *seg_tvb;
 
-  if (extflag) {
-    offset += 2;
-  }
+  if (!parse_data_group(tvb, pinfo, &dg))
+    return false;
 
-  dg_ti = proto_tree_add_protocol_format(tree, proto_mot, tvb, 0, -1,
-      "Data Group type %d", dgtype);
-  dg_tree = proto_item_add_subtree(dg_ti, ett_mot);
-  offset = 0;
+  col_set_str(pinfo->cinfo, COL_PROTOCOL, "MOT");
+  col_append_sep_fstr(pinfo->cinfo, COL_INFO, " ", "%s tid %u seg %u%s",
+      val_to_str_const(dg.dgtype, dg_type_vals, "?"), dg.tid, dg.segnum,
+      dg.last ? " (last)" : "");
+
+  ti = proto_tree_add_protocol_format(tree, proto_mot, tvb, 0, -1,
+      "Multimedia Object Transfer (MOT), %s, transport id %u, segment %u",
+      val_to_str_const(dg.dgtype, dg_type_vals, "?"), dg.tid, dg.segnum);
+  mot_tree = proto_item_add_subtree(ti, ett_mot);
+
+  dg_tree = proto_tree_add_subtree_format(mot_tree, tvb, 0, -1, ett_mot_dg, NULL,
+      "Data Group type %u", dg.dgtype);
   proto_tree_add_item(dg_tree, hf_ext_flag, tvb, offset, 1, ENC_BIG_ENDIAN);
   proto_tree_add_item(dg_tree, hf_crc_flag, tvb, offset, 1, ENC_BIG_ENDIAN);
   proto_tree_add_item(dg_tree, hf_seg_flag, tvb, offset, 1, ENC_BIG_ENDIAN);
@@ -332,86 +436,47 @@ dissect_data_group(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
   proto_tree_add_item(dg_tree, hf_ci, tvb, offset, 1, ENC_BIG_ENDIAN);
   proto_tree_add_item(dg_tree, hf_ri, tvb, offset, 1, ENC_BIG_ENDIAN);
   offset++;
-  if (extflag) {
+  if (dg.extflag) {
     proto_tree_add_item(dg_tree, hf_ext_field, tvb, offset, 2, ENC_BIG_ENDIAN);
     offset += 2;
   }
-  if (segflag || uaflag) {
-    proto_item *ti;
-    proto_tree *sess_tree;
-    guint8 hdr = 0;
-    guint16 li = 0, len = 0;
-    if (segflag) {
-      len = 2;
-    }
-    if (uaflag) {
-      hdr = tvb_get_uint8(tvb, offset + len);
-      li = hdr & 0x0f;
-      len = len + 1 + li;
-    }
-    ti = proto_tree_add_protocol_format(dg_tree, proto_mot, tvb, offset, len,
-        "Session Header");
-    sess_tree = proto_item_add_subtree(ti, ett_mot);
-    if (segflag) {
-      guint16 segnum = tvb_get_ntohs(tvb, offset);
-      segnum = segnum & 0x7fff;
-      proto_tree_add_item(sess_tree, hf_seglast, tvb, offset, 2, ENC_BIG_ENDIAN);
-      proto_tree_add_item(sess_tree, hf_segnum, tvb, offset, 2, ENC_BIG_ENDIAN);
-      offset += 2;
-      proto_item_append_text(dg_ti, " seg %d", segnum);
-    }
-    if (uaflag) {
-      proto_tree_add_item(sess_tree, hf_uafrfa, tvb, offset, 1, ENC_BIG_ENDIAN);
-      proto_tree_add_item(sess_tree, hf_uaftid_flag, tvb, offset, 1, ENC_BIG_ENDIAN);
-      proto_tree_add_item(sess_tree, hf_uafli, tvb, offset, 1, ENC_BIG_ENDIAN);
-      offset++;
-      if (hdr & 0x10) {
-        guint16 tid = tvb_get_ntohs(tvb, offset);
-        proto_tree_add_item(sess_tree, hf_uaftid, tvb, offset, 2, ENC_BIG_ENDIAN);
-        offset += 2;
-        li -= 2;
-        proto_item_append_text(dg_ti, " transport id %d", tid);
-      }
-      if (li > 0)
-        proto_tree_add_item(sess_tree, hf_uafadr, tvb, offset, li, ENC_NA);
-      offset += li;
-    }
+
+  {
+    proto_tree *sess_tree = proto_tree_add_subtree(dg_tree, tvb, offset,
+        dg.seg_hdr_offset - offset, ett_mot_session, NULL, "Session Header");
+    proto_tree_add_item(sess_tree, hf_seglast, tvb, offset, 2, ENC_BIG_ENDIAN);
+    proto_tree_add_item(sess_tree, hf_segnum, tvb, offset, 2, ENC_BIG_ENDIAN);
+    offset += 2;
+    proto_tree_add_item(sess_tree, hf_uafrfa, tvb, offset, 1, ENC_BIG_ENDIAN);
+    proto_tree_add_item(sess_tree, hf_uaftid_flag, tvb, offset, 1, ENC_BIG_ENDIAN);
+    proto_tree_add_item(sess_tree, hf_uafli, tvb, offset, 1, ENC_BIG_ENDIAN);
+    offset++;
+    proto_tree_add_item(sess_tree, hf_uaftid, tvb, offset, 2, ENC_BIG_ENDIAN);
+    if (dg.uaf_len > 2)
+      proto_tree_add_item(sess_tree, hf_uafadr, tvb, offset + 2, dg.uaf_len - 2, ENC_NA);
+    offset += dg.uaf_len;
   }
+
+  /* MOT segmentation header */
   proto_tree_add_item(dg_tree, hf_seg_rep, tvb, offset, 2, ENC_BIG_ENDIAN);
-  proto_tree_add_item(dg_tree, hf_seg_size, tvb, offset, 2, ENC_BIG_ENDIAN);
+  ci = proto_tree_add_item(dg_tree, hf_seg_size, tvb, offset, 2, ENC_BIG_ENDIAN);
+  if (dg.seg_size != dg.data_len)
+    expert_add_info_format(pinfo, ci, &ei_mot_bad_length,
+        "Segment size %u, but the segment carries %u bytes", dg.seg_size, dg.data_len);
   offset += 2;
 
-  if (crcflag) {
-    guint payload_len = tvb_captured_length(tvb) - offset - 2;
-    proto_tree_add_item(tree, hf_dg_data, tvb, offset, payload_len, ENC_NA);
-    new_tvb = tvb_new_subset_length(tvb, offset, payload_len);
-    offset += payload_len;
-    proto_tree_add_item(tree, hf_dg_crc, tvb, offset, 2, ENC_BIG_ENDIAN);
-  } else {
-    new_tvb = tvb_new_subset_remaining(tvb, offset);
-    proto_tree_add_item(tree, hf_dg_data, tvb, offset, -1, ENC_NA);
+  seg_tvb = tvb_new_subset_length(tvb, offset, dg.data_len);
+  if (dg.data_len > 0)
+    proto_tree_add_item(dg_tree, hf_dg_data, tvb, offset, dg.data_len, ENC_NA);
+  offset += dg.data_len;
+  if (dg.crcflag) {
+    ci = proto_tree_add_item(dg_tree, hf_dg_crc, tvb, offset, 2, ENC_BIG_ENDIAN);
+    proto_item_append_text(ci, " (Ok)");  /* the heuristic only accepts good CRCs */
+    ci = proto_tree_add_boolean(dg_tree, hf_dg_crc_ok, tvb, offset, 2, true);
+    proto_item_set_generated(ci);
   }
-  switch (dgtype) {
-    case 6:
-      dissect_dg6(new_tvb, pinfo, tree);
-      break;
-    default:
-      break;
-  }
-  /* ci/ri are decoded for the info column text above; keep them referenced */
-  (void)ci;
-  (void)ri;
-  return true;
-}
 
-static bool
-dissect_mot(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
-{
-  proto_tree *mot_tree;
-  proto_item *ti = proto_tree_add_protocol_format(tree, proto_mot, tvb, 0, -1,
-      "Multimedia Object Transfer (MOT)");
-
-  mot_tree = proto_item_add_subtree(ti, ett_mot);
-  dissect_data_group(tvb, pinfo, mot_tree);
+  if (dg.dgtype == 6 && dg.segnum == 0)
+    dissect_dg6(seg_tvb, mot_tree);
   return true;
 }
