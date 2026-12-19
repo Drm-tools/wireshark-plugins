@@ -17,6 +17,12 @@ project(wireshark-plugins VERSION 1.0.0
 
 find_package(Wireshark CONFIG REQUIRED)
 
+# The sources use the Wireshark 4.4 plugin API (see mdi/drm-compat.h for the
+# shims covering later renames). Older releases cannot load them.
+if(DEFINED Wireshark_VERSION AND Wireshark_VERSION VERSION_LESS 4.4)
+	message(FATAL_ERROR "Wireshark ${Wireshark_VERSION} found, but these plugins need 4.4 or later")
+endif()
+
 # Wireshark's public headers include GLib's. Some installations do not
 # propagate GLib's include directories through the exported epan target,
 # so query GLib via pkg-config and apply its compile options (include
@@ -50,7 +56,8 @@ add_compile_definitions(
 )
 
 # DRM bundle: MDI/DI + FAC + SDC + MSC + RSCI + packet mode.
-# Hooks into the in-tree DCP (ETSI) dissector via "dcp-tpl.ptr".
+# Hooks into the in-tree DCP (ETSI) dissector by taking over DCP-AF payload
+# type 'T' ("dcp-af.pt"); see proto_reg_handoff_drm_di().
 add_library(drm-di MODULE
 	mdi/packet-drm-di.c
 	mdi/packet-drm-fac.c

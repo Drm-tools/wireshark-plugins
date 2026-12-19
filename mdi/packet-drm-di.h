@@ -12,7 +12,7 @@
 #ifndef __PACKET_DRM_DI_H
 #define __PACKET_DRM_DI_H
 
-#include <epan/packet.h>
+#include "drm-compat.h"
 #include "drm-data.h"
 
 extern int proto_drm_di;
