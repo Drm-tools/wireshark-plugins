@@ -388,7 +388,6 @@ dissect_sdc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
   const guint8 *crc_buf;
   unsigned long c;
   gint crcp = len - 2;
-  drm_data_t *drm_data = get_drm_data(pinfo);
 
   if (len == 0) { /* in the RSCI, sdc_ can be empty when rx not synced */
     proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, 0,
@@ -412,14 +411,13 @@ dissect_sdc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
     guint8 type = tvb_get_uint8(tvb, offset) >> 4;
     ci = proto_tree_add_item(sdc_tree, hf_sdc_type, tvb, offset, 1, ENC_BIG_ENDIAN);
     proto_item_set_hidden(ci);
-    if (drm_data != NULL)
-      drm_data->sdc_bytes = bytes;
+    uint8_t version = bytes & 1;
     bytes = bytes / 2;
     if (bytes == 0)
       break;
     bytes += 1; /* SDC length is weird because data field is n bytes + 4 bits */
     next_tvb = tvb_new_subset_length(tvb, offset, bytes);
-    if (!dissector_try_uint(sdc_dissector_table, type, next_tvb, pinfo, sdc_tree)) {
+    if (!dissector_try_uint_with_data(sdc_dissector_table, type, next_tvb, pinfo, sdc_tree, true, &version)) {
       proto_tree_add_protocol_format(sdc_tree, proto_drm_sdc, tvb, offset, bytes,
           "Type %d", type);
     }
@@ -463,13 +461,12 @@ dissect_type0(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U
   guint offset = 0;
   guint len = tvb_captured_length(tvb);
   guint i, streams;
-  drm_data_t *drm_data = get_drm_data(pinfo);
   guint8 version = 0;
 
   if (len == 0)
     return 0;
-  if (drm_data != NULL)
-    version = drm_data->sdc_bytes & 1;
+  if (data != NULL)
+    version = *(const uint8_t *)data;
   streams = (len - 1) / 3;
   ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, len,
       "Type 0: multiplex description for %s configuration with %d streams",
@@ -504,11 +501,10 @@ dissect_type2(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U
 {
   proto_tree *sub_tree;
   proto_item *ti;
-  drm_data_t *drm_data = get_drm_data(pinfo);
   guint8 version = 0;
 
-  if (drm_data != NULL)
-    version = drm_data->sdc_bytes & 1;
+  if (data != NULL)
+    version = *(const uint8_t *)data;
   ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, tvb_captured_length(tvb),
       "Type 2: conditional access data for %s configuration",
       version ? "the next" : "this");
@@ -610,7 +606,7 @@ dissect_type5(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U
 
   if (drm_data == NULL)
     return 0;
-  version = drm_data->sdc_bytes & 1;
+  version = data ? *(const uint8_t *)data : 0;
   if (version == 0) {
     guint8 s = tvb_get_uint8(tvb, 0) & 0x03;
     drm_data->stream_data[s].valid = TRUE;
@@ -782,7 +778,7 @@ dissect_type9(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U
 
   if (drm_data == NULL)
     return 0;
-  version = drm_data->sdc_bytes & 1;
+  version = data ? *(const uint8_t *)data : 0;
   if (version == 0) {
     guint8 s = tvb_get_uint8(tvb, 0) & 0x03;
     guint8 n = tvb_get_uint8(tvb, 1);
@@ -818,12 +814,11 @@ dissect_type10(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _
 {
   proto_tree *sub_tree;
   proto_item *ti;
-  drm_data_t *drm_data = get_drm_data(pinfo);
   guint8 version = 0;
   dissector_handle_t fac_handle;
 
-  if (drm_data != NULL)
-    version = drm_data->sdc_bytes & 1;
+  if (data != NULL)
+    version = *(const uint8_t *)data;
   ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, tvb_captured_length(tvb),
       "Type 10: FAC for %s configuration",
       version ? "the next" : "this");
@@ -1058,16 +1053,11 @@ dissect_sdci(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_
   } else {
     proto_tree *sdci_tree;
     proto_item *ti;
-    drm_data_t *drm_data = get_drm_data(pinfo);
 
     ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, -1, "sdci");
     sdci_tree = proto_item_add_subtree(ti, ett_sdci);
-    /* The SDC carried inside RSCI describes the received multiplex, not the
-     * distributed one: hide the conversation state from the type dissectors. */
-    p_remove_proto_data(wmem_file_scope(), pinfo, proto_drm_di, 0);
+    /* Same layout as an SDC type 0 body, always for this configuration. */
     dissect_type0(tvb, pinfo, sdci_tree, NULL);
-    if (drm_data != NULL)
-      p_add_proto_data(wmem_file_scope(), pinfo, proto_drm_di, 0, drm_data);
   }
   return tvb_captured_length(tvb);
 }

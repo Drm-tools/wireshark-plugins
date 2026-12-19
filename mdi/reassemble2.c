@@ -9,19 +9,7 @@
  *
  ******************************************************************************
  *
- * This program is free software; you can redistribute it and/or modify it under
- * the terms of the GNU General Public License as published by the Free Software
- * Foundation; either version 2 of the License, or (at your option) any later
- * version.
- *
- * This program is distributed in the hope that it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
- * FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
- * details.
- *
- * You should have received a copy of the GNU General Public License along with
- * this program; if not, write to the Free Software Foundation, Inc.,
- * 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
+ * SPDX-License-Identifier: GPL-2.0-or-later
  *
 \******************************************************************************/
 
@@ -31,186 +19,144 @@
 
 #include <string.h>
 
-typedef const void* cvoidp;
-
-struct _segment_tracker
+/* Every segment keeps its own length: segments of one object need not be
+ * the same size (a padded packet can come anywhere in a data unit), and
+ * copying a fixed "segment size" out of each one read past the end of the
+ * shorter ones. */
+typedef struct _segment
 {
-	cvoidp* seg_data;
-	int segments;
-	int max_segments;
-};
-
-typedef struct _segment_tracker* segment_tracker;
-
-void segment_tracker_reset(segment_tracker s)
-{
-  if(s==NULL)
-    return;
-  if(s->seg_data) {
-	s->seg_data=NULL;
-  }
-  s->segments = s->max_segments = 0;
-}
-
-void segment_tracker_resize(segment_tracker s, int new_size)
-{
-  if(s==NULL)
-    return;
-  if(s->max_segments<new_size) {
-    if(new_size<16)
-	  s->max_segments = 16;
-	else
-	  s->max_segments = 2*new_size;
-    cvoidp* n = (cvoidp*)wmem_alloc0(wmem_file_scope(), s->max_segments*sizeof(void*));
-    if(s->segments>0) {
-	   int i;
-	   for(i=0; i<s->segments; i++)
-	     n[i] = s->seg_data[i];
-    }
-	s->seg_data = n;
-  }
-}
-
-int segment_tracker_size(segment_tracker s)
-{
-  if(s==NULL)
-    return 0;
-  return s->segments;
-}
-
-int segment_tracker_ready(segment_tracker s)
-{
-  int i;
-  if(s==NULL)
-    return 0;
-  if (s->segments == 0)
-		return 0;
-  for ( i = 0; i < s->segments; i++)
-  {
-	if (s->seg_data[i] == 0)
-	{
-		return 0;
-	}
-  }
-  return 1;
-}
-
-void segment_tracker_add_segment(segment_tracker s, int seg, const void* data)
-{
-  if(s==NULL)
-    return;
-  if(seg >= s->max_segments)
-    segment_tracker_resize(s, seg + 1);
-  if(seg >= s->segments)
-    s->segments = seg+1;
-  s->seg_data[seg] = data;
-}
-
-int segment_tracker_have_segment (segment_tracker s, int seg)
-{
-  if(s==NULL)
-    return 0;
-  if (seg <  s->segments)
-    return s->seg_data[seg]?1:0;
-  return 0;
-}
+	const unsigned char* data;   /* NULL: not received yet */
+	unsigned size;
+} segment;
 
 struct _reassembler
 {
-	int last_segment_num;
-	int last_segment_size;
-	size_t segment_size;
-	struct _segment_tracker tracker;
-	int ready;
+	segment* seg;
+	unsigned allocated;          /* entries in seg[] */
+	unsigned count;              /* 1 + highest segment number seen */
+	unsigned total;              /* bytes received so far */
+	int last_segment_num;        /* -1 until the last segment arrives */
+	bool ready;
 };
 
 reassembler reassembler_new(void)
 {
-  reassembler r = (reassembler)wmem_alloc0(wmem_file_scope(), sizeof(struct _reassembler));
-  r->last_segment_num=-1;
-  r->last_segment_size = -1;
-  r->segment_size=-1;
-  r->tracker.seg_data=NULL;
-  segment_tracker_reset(&r->tracker);
-  r->ready = 0;
+  reassembler r = wmem_new0(wmem_file_scope(), struct _reassembler);
+  r->last_segment_num = -1;
   return r;
 }
 
 void reassembler_delete(reassembler r)
 {
   (void)r;
- /* nothing to do: memory is owned by the wmem file scope */
+  /* nothing to do: memory is owned by the wmem file scope */
 }
 
-int reassembler_ready(reassembler r)
+bool reassembler_ready(reassembler r)
 {
-  if(r==NULL)
-    return 0;
-  return r->ready;
+  return r != NULL && r->ready;
 }
 
-void reassembler_add_segment(
-  reassembler r, 
-  const void* data, int size,
-  int seg, int last)
+static bool grow(reassembler r, unsigned needed)
 {
-  void *dest;
-  if(r==NULL)
-    return;
-  dest = wmem_alloc(wmem_file_scope(), size);
-  memcpy(dest, data, size);
-  segment_tracker_add_segment(&r->tracker, seg, dest);
-  if (last) {
-    if (r->last_segment_num == -1) {
-      r->last_segment_num = seg;
-	  r->last_segment_size = size;
-	  /* three cases:
-			   1: single segment - easy! (actually degenerate with case 3)
-			   2: multi-segment and the last segment came first.
-			   3: normal - some segment, not the last, came first, 
-			   we know the segment size
-       */
-      if (seg == 0) {	/* case 1,3 */
-        r->segment_size = size;
-      } else if (r->segment_size == 0) {/* case 2 */
-        r->last_segment_size = size;
+  unsigned n;
+  segment* s;
+
+  if (needed <= r->allocated)
+    return true;
+  n = r->allocated ? r->allocated : 16;
+  while (n < needed)
+    n *= 2;
+  if (n > REASSEMBLER_MAX_SEGMENTS)
+    n = REASSEMBLER_MAX_SEGMENTS;
+  s = wmem_alloc0_array(wmem_file_scope(), segment, n);
+  if (r->count > 0)
+    memcpy(s, r->seg, r->count * sizeof(segment));
+  r->seg = s;
+  r->allocated = n;
+  return true;
+}
+
+static bool complete(reassembler r)
+{
+  unsigned i;
+
+  if (r->last_segment_num < 0)
+    return false;
+  for (i = 0; i <= (unsigned)r->last_segment_num; i++)
+    if (r->seg[i].data == NULL)
+      return false;
+  return true;
+}
+
+bool reassembler_add_segment(
+  reassembler r,
+  const void* data, unsigned size,
+  unsigned seg, bool last)
+{
+  unsigned char* copy;
+
+  if (r == NULL || r->ready)
+    return false;
+  if (seg >= REASSEMBLER_MAX_SEGMENTS)
+    return false;
+  if (r->last_segment_num >= 0 && seg > (unsigned)r->last_segment_num)
+    return false;
+  if (size > REASSEMBLER_MAX_SIZE - r->total)
+    return false;
+  if (!grow(r, seg + 1))
+    return false;
+  if (r->seg[seg].data != NULL)
+    return true; /* duplicate: keep the first copy */
+
+  /* never NULL, even for an empty segment */
+  copy = (unsigned char*)wmem_alloc(wmem_file_scope(), size ? size : 1);
+  if (size)
+    memcpy(copy, data, size);
+  r->seg[seg].data = copy;
+  r->seg[seg].size = size;
+  r->total += size;
+  if (seg >= r->count)
+    r->count = seg + 1;
+
+  if (last && r->last_segment_num < 0) {
+    unsigned i;
+    r->last_segment_num = (int)seg;
+    /* forget anything received beyond the last segment */
+    for (i = seg + 1; i < r->count; i++) {
+      if (r->seg[i].data != NULL) {
+        r->total -= r->seg[i].size;
+        r->seg[i].data = NULL;
+        r->seg[i].size = 0;
       }
-    } /* otherwise do nothing as we already have the last segment */
-  } else {
-    r->segment_size = size;
+    }
+    r->count = seg + 1;
   }
 
-  if ((r->last_segment_size != -1)	/* we have the last segment */
-		&& (r->ready == 0)	/* we haven't already completed reassembly */
-		&& segment_tracker_ready (&r->tracker)		/* there are no gaps */
-		)
-	{
-		r->ready = 1;
-	}
+  r->ready = complete(r);
+  return true;
 }
 
-int reassembler_reassembled_size(reassembler r)
+unsigned reassembler_reassembled_size(reassembler r)
 {
-  if(r==NULL)
-    return -1;
-  return r->segment_size*r->last_segment_num+r->last_segment_size;
+  if (r == NULL || !r->ready)
+    return 0;
+  return r->total;
 }
 
-int reassembler_reassemble(reassembler r, void* data_out, int max_size)
+unsigned reassembler_reassemble(reassembler r, void* data_out, unsigned max_size)
 {
-  int i, size;
-  char *dest = (char*)data_out;
-  if(r==NULL)
-    return -1;
-  if(!r->ready)
-    return -1;
-  size = reassembler_reassembled_size(r);
-  if(max_size<size)
-    return -1;
-  for(i=0; i<r->last_segment_num; i++) {
-    memcpy(dest, r->tracker.seg_data[i], r->segment_size);
-    dest += r->segment_size;
+  unsigned i, size;
+  unsigned char *dest = (unsigned char*)data_out;
+
+  if (r == NULL || !r->ready)
+    return 0;
+  size = r->total;
+  if (max_size < size)
+    return 0;
+  for (i = 0; i <= (unsigned)r->last_segment_num; i++) {
+    memcpy(dest, r->seg[i].data, r->seg[i].size);
+    dest += r->seg[i].size;
   }
-  memcpy(dest, r->tracker.seg_data[r->last_segment_num], r->last_segment_size);
   return size;
 }

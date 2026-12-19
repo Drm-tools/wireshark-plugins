@@ -17,6 +17,13 @@
 
 int proto_drm_msc = -1;
 
+/* Heuristic sub-dissector lists. Each entry is called with a
+ * drm_msc_ctx_t * as its data argument, which says which stream (0-3)
+ * the buffer came from and what the SDC said about it.
+ *   "drm-msc"       every stream, before anything else
+ *   "drm-msc.audio" the audio part of an audio stream
+ *   "drm-msc.text"  the 4-byte text message part of an audio stream
+ *   "drm-msc.data"  a data stream (DRM packet mode registers here) */
 static heur_dissector_list_t msc_heur_list;
 static heur_dissector_list_t msc_audio_heur_list;
 static heur_dissector_list_t msc_text_heur_list;
@@ -26,7 +33,7 @@ static int hf_audio[4] = {-1,-1,-1,-1};
 static int hf_text[4] = {-1,-1,-1,-1};
 static int hf_data[4] = {-1,-1,-1,-1};
 
-static gint ett_msc = -1;
+static int ett_msc = -1;
 
 void
 proto_register_drm_msc(int proto _U_)
@@ -93,79 +100,31 @@ proto_register_drm_msc(int proto _U_)
       "data in stream 3", HFILL}
      }
   };
+  static int *ett[] = { &ett_msc };
 
   proto_drm_msc = proto_register_protocol("DRM Main Service Channel",
       "DRM-MSC", "drm-msc");
 
   proto_register_field_array(proto_drm_msc, hf, array_length(hf));
-  static gint *ett[] = { &ett_msc };
   proto_register_subtree_array(ett, array_length(ett));
 
   /* subdissector code */
   msc_heur_list = register_heur_dissector_list("drm-msc", proto_drm_msc);
-  msc_audio_heur_list = register_heur_dissector_list("drm-msc.str0.audio", proto_drm_msc);
-  register_heur_dissector_list("drm-msc.str1.audio", proto_drm_msc);
-  register_heur_dissector_list("drm-msc.str2.audio", proto_drm_msc);
-  register_heur_dissector_list("drm-msc.str3.audio", proto_drm_msc);
-  msc_text_heur_list = register_heur_dissector_list("drm-msc.str0.text", proto_drm_msc);
-  register_heur_dissector_list("drm-msc.str1.text", proto_drm_msc);
-  register_heur_dissector_list("drm-msc.str2.text", proto_drm_msc);
-  register_heur_dissector_list("drm-msc.str3.text", proto_drm_msc);
-  msc_data_heur_list = register_heur_dissector_list("drm-msc.str0.data", proto_drm_msc);
-  register_heur_dissector_list("drm-msc.str1.data", proto_drm_msc);
-  register_heur_dissector_list("drm-msc.str2.data", proto_drm_msc);
-  register_heur_dissector_list("drm-msc.str3.data", proto_drm_msc);
+  msc_audio_heur_list = register_heur_dissector_list("drm-msc.audio", proto_drm_msc);
+  msc_text_heur_list = register_heur_dissector_list("drm-msc.text", proto_drm_msc);
+  msc_data_heur_list = register_heur_dissector_list("drm-msc.data", proto_drm_msc);
 }
 
-static gboolean
-dissect_msc_audio(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
+static void
+dissect_msc_part(heur_dissector_list_t list, int hf, tvbuff_t *tvb, packet_info *pinfo,
+    proto_tree *tree, drm_msc_ctx_t *ctx)
 {
-  drm_data_t *data = get_drm_data(pinfo);
-  if (data == NULL)
-    return FALSE;
-  gint s = data->stream;
-  if (s < 0 || s > 3 || data->stream_data[s].valid == FALSE || data->stream_data[s].audio_not_data == FALSE)
-    return FALSE;
-  proto_tree_add_item(tree, hf_audio[s], tvb, 0, -1, ENC_NA);
-  return TRUE;
-}
-
-static gboolean
-dissect_msc_text(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
-{
-  drm_data_t *data = get_drm_data(pinfo);
-  if (data == NULL)
-    return FALSE;
-  gint s = data->stream;
-  if (0 <= s && s <= 3) {
-    stream_t *stream_data = &data->stream_data[s];
-    if (stream_data->audio_not_data == FALSE)
-      return FALSE;
-    if (stream_data->text_active == FALSE)
-      return FALSE;
-    proto_tree_add_item(tree, hf_text[s], tvb, 0, -1, ENC_NA);
-  } else {
-    return FALSE;
-  }
-  return TRUE;
-}
-
-static gboolean
-dissect_msc_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
-{
-  drm_data_t *data = get_drm_data(pinfo);
-  if (data == NULL)
-    return FALSE;
-  gint s = data->stream;
-  if (s < 0 || s > 3 || data->stream_data[s].valid == FALSE || data->stream_data[s].audio_not_data == TRUE)
-    return FALSE;
-
   heur_dtbl_entry_t *hdtbl_entry = NULL;
-  if (dissector_try_heuristic(msc_data_heur_list, tvb, pinfo, tree, &hdtbl_entry, NULL))
-    return TRUE;
 
-  proto_tree_add_item(tree, hf_data[s], tvb, 0, -1, ENC_NA);
-  return TRUE;
+  if (tvb_reported_length(tvb) == 0)
+    return;
+  if (!dissector_try_heuristic(list, tvb, pinfo, tree, &hdtbl_entry, ctx))
+    proto_tree_add_item(tree, hf, tvb, 0, -1, ENC_NA);
 }
 
 static void
@@ -176,37 +135,43 @@ dissect_msc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int s)
   proto_item *ti = proto_tree_add_protocol_format(tree, proto_drm_msc, tvb, 0, -1,
       "DRM Main Service Channel (MSC) stream %d", s);
   proto_tree *msc_tree = proto_item_add_subtree(ti, ett_msc);
-  gboolean done = FALSE;
+  heur_dtbl_entry_t *hdtbl_entry = NULL;
+  drm_msc_ctx_t *ctx = wmem_new0(pinfo->pool, drm_msc_ctx_t);
+  stream_t *sd;
+
+  ctx->drm = get_drm_data(pinfo);
+  ctx->stream = s;
 
   /* this allows external sub-dissectors for the msc */
-  heur_dtbl_entry_t *hdtbl_entry = NULL;
-  if (dissector_try_heuristic(msc_heur_list, tvb, pinfo, msc_tree, &hdtbl_entry, NULL))
+  if (dissector_try_heuristic(msc_heur_list, tvb, pinfo, msc_tree, &hdtbl_entry, ctx))
     return;
-  drm_data_t *data = get_drm_data(pinfo);
-  if (data != NULL) {
-    data->stream = s;
-    if (data->stream_data[s].audio_not_data) {
-      if (data->stream_data[s].text_active) {
-        guint bytes = tvb_captured_length(tvb);
-        if (bytes < 4) {
-          proto_item_append_text(ti, ": audio+text but stream too small");
-          done = TRUE;
-        } else {
-          tvbuff_t *audio_tvb = tvb_new_subset_length(tvb, 0, bytes - 4);
-          tvbuff_t *text_tvb = tvb_new_subset_length(tvb, bytes - 4, 4);
-          done = dissect_msc_audio(audio_tvb, pinfo, msc_tree);
-          dissect_msc_text(text_tvb, pinfo, msc_tree);
-        }
-      } else {
-        done = dissect_msc_audio(tvb, pinfo, msc_tree);
-      }
-    } else {
-      done = dissect_msc_data(tvb, pinfo, msc_tree);
-    }
-  }
-  if (!done) {
+
+  sd = ctx->drm ? &ctx->drm->stream_data[s] : NULL;
+  if (sd == NULL || !sd->valid) {
     proto_item_append_text(ti, " (not described by SDC)");
     proto_tree_add_item(msc_tree, hf_data[s], tvb, 0, -1, ENC_NA);
+    return;
+  }
+
+  if (sd->audio_not_data) {
+    unsigned bytes = tvb_captured_length(tvb);
+    if (sd->text_active) {
+      /* The text message is the last four bytes of the (lower protected
+       * part of the) stream. */
+      if (bytes < 4) {
+        proto_item_append_text(ti, ": audio+text but stream too small");
+        proto_tree_add_item(msc_tree, hf_data[s], tvb, 0, -1, ENC_NA);
+        return;
+      }
+      dissect_msc_part(msc_audio_heur_list, hf_audio[s],
+          tvb_new_subset_length(tvb, 0, bytes - 4), pinfo, msc_tree, ctx);
+      dissect_msc_part(msc_text_heur_list, hf_text[s],
+          tvb_new_subset_length(tvb, bytes - 4, 4), pinfo, msc_tree, ctx);
+    } else {
+      dissect_msc_part(msc_audio_heur_list, hf_audio[s], tvb, pinfo, msc_tree, ctx);
+    }
+  } else {
+    dissect_msc_part(msc_data_heur_list, hf_data[s], tvb, pinfo, msc_tree, ctx);
   }
 }
 

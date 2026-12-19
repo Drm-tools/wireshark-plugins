@@ -18,11 +18,20 @@
 extern int proto_drm_di;
 extern int proto_drm_fac;
 
-void MjdToDate(guint32 Mjd, guint32 *Year, guint32 *Month, guint32 *Day);
+void MjdToDate(uint32_t Mjd, uint32_t *Year, uint32_t *Month, uint32_t *Day);
 
-/* Per-packet DRM multiplex state, shared between the DI sub-dissectors.
- * Stored on the conversation by dissect_di() and attached to each packet. */
+/* The multiplex state to use while dissecting this frame.
+ *
+ * On the first pass this is the conversation's running state, which the
+ * FAC/SDC dissectors update. On later passes it is a scratch copy of the
+ * state as it was when the frame was first dissected, so a frame always
+ * decodes the same way, whatever was dissected before it.
+ * NULL outside a DI tag packet. */
 drm_data_t *get_drm_data(packet_info *pinfo);
+
+/* The conversation state, for code that keeps first-pass bookkeeping such
+ * as packet mode reassembly. NULL on later passes and outside DI. */
+drm_conv_t *get_drm_conv(packet_info *pinfo);
 
 void proto_register_drm_fac(int proto);
 void proto_register_drm_sdc(int proto);
