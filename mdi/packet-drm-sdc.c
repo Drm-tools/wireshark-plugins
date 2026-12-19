@@ -147,7 +147,7 @@ void MjdToDate(guint32 Mjd, guint32 *Year, guint32 *Month, guint32 *Day)
 }
 
 void
-proto_register_drm_sdc(int proto)
+proto_register_drm_sdc(int proto _U_)
 {
   static hf_register_info hf[] = {
     {&hf_sdc_afs_index,
@@ -367,7 +367,8 @@ proto_register_drm_sdc(int proto)
     &ett_type11
   };
 
-  proto_drm_sdc = proto;
+  proto_drm_sdc = proto_register_protocol("DRM Service Description Channel",
+      "DRM-SDC", "drm-sdc");
 
   proto_register_field_array(proto_drm_sdc, hf, array_length(hf));
   proto_register_subtree_array(ett, array_length(ett));
@@ -1072,10 +1073,8 @@ dissect_sdci(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_
 }
 
 void
-register_sdc_dissectors(int proto)
+register_sdc_dissectors(int proto _U_)
 {
-  proto_drm_sdc = proto;
-
   sdc_handle = create_dissector_handle(dissect_sdc, proto_drm_sdc);
   dissector_add_string("drm-di.tag", "sdc_", sdc_handle);
 

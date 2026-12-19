@@ -219,7 +219,7 @@ proto_reg_handoff_drm_di(void)
 
   /* Named registration so the SDC type 10 element can call the FAC
    * dissector via find_dissector("drm-fac"). */
-  fac_handle = register_dissector("drm-fac", dissect_fac, proto_drm_di);
+  fac_handle = register_dissector("drm-fac", dissect_fac, proto_drm_fac);
   dissector_add_string("drm-di.tag", "fac_", fac_handle);
 
   register_sdc_dissectors(proto_drm_di);

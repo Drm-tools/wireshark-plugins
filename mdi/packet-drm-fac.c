@@ -219,8 +219,10 @@ sequentially. When a mixture of audio and data services is present then the patt
    - Data CA indication 1 bit
    - Rfa 6 bits
 */
+int proto_drm_fac = -1;
+
 void
-proto_register_drm_fac(int proto)
+proto_register_drm_fac(int proto _U_)
 {
   static hf_register_info hf[] = {
     {&hf_fac_layer,
@@ -330,7 +332,9 @@ proto_register_drm_fac(int proto)
     &ett_fac
   };
 
-  proto_register_field_array(proto, hf, array_length(hf));
+  proto_drm_fac = proto_register_protocol("DRM Fast Access Channel",
+      "DRM-FAC", "drm-fac");
+  proto_register_field_array(proto_drm_fac, hf, array_length(hf));
   proto_register_subtree_array(ett, array_length(ett));
 }
 
@@ -358,7 +362,7 @@ dissect_fac(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
   drm_data_t *drm_data = get_drm_data(pinfo);
 
   if (len == 0) { /* in the RSCI, fac_ can be empty when rx not synced */
-    proto_tree_add_protocol_format(tree, proto_drm_di, tvb, 0, 0,
+    proto_tree_add_protocol_format(tree, proto_drm_fac, tvb, 0, 0,
         "DRM Fast Access Channel (FAC) (not synced)");
     return 0;
   }
@@ -376,7 +380,7 @@ dissect_fac(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
   }
   c = crc_drm((const char *)crc_buf, len, 8, 0x11d, 1);
 
-  ti = proto_tree_add_protocol_format(tree, proto_drm_di, tvb, 0, -1,
+  ti = proto_tree_add_protocol_format(tree, proto_drm_fac, tvb, 0, -1,
       "DRM Fast Access Channel (FAC)");
   fac_tree = proto_item_add_subtree(ti, ett_fac);
   proto_tree_add_item(fac_tree, hf_fac_layer, tvb, 0, 1, ENC_BIG_ENDIAN);

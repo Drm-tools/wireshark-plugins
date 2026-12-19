@@ -131,7 +131,7 @@ proto_register_drm_packet_mode(void)
   };
 
   proto_drm_packet_mode = proto_register_protocol("DRM Packet Mode",
-      "DRM-Packet-Mode", "drm-packet-mode");
+      "DRM-Packet-Mode", "drm-packet");
 
   proto_register_field_array(proto_drm_packet_mode, hf, array_length(hf));
   proto_register_subtree_array(ett, array_length(ett));

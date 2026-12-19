@@ -16,6 +16,7 @@
 #include "drm-data.h"
 
 extern int proto_drm_di;
+extern int proto_drm_fac;
 
 void MjdToDate(guint32 Mjd, guint32 *Year, guint32 *Month, guint32 *Day);
 
