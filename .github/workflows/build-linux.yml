@@ -1,0 +1,40 @@
+name: Build Linux plugins
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential \
+            libglib2.0-dev \
+            libwireshark-dev \
+            pkg-config
+
+      - name: Build MDI and MOT dissectors
+        run: |
+          export CFLAGS="$(pkg-config --cflags glib-2.0) -I/usr/include/wireshark -I/usr/src/wireshark"
+          make -C mdi -f Makefile.linux
+          make -C mot
+
+      - name: Upload plugin libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: wireshark-dissector-plugins-linux
+          path: |
+            mdi/drm_di.so
+            mot/mot.so
+          if-no-files-found: error

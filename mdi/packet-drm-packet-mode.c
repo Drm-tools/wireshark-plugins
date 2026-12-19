@@ -30,7 +30,7 @@
 #include <gmodule.h>
 #include <epan/emem.h>
 #include <epan/prefs.h>
-#include <epan/crcdrm.h>
+#include "crcdrm.h"
 #include <string.h>
 #include "packet-drm-di.h"
 #include "drm-data.h"

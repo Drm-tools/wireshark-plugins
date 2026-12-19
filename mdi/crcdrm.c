@@ -25,7 +25,7 @@
 
 // NOTE this is in epan but not exported ?
 
-#include <epan/crcdrm.h>
+#include "crcdrm.h"
 
 unsigned long crc_drm(const char *data, size_t bytesize,
 	unsigned short num_crc_bits, unsigned long crc_gen, int invert)
