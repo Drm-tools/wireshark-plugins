@@ -26,6 +26,7 @@ static int hf_fac_rm_flag = -1;
 static int hf_fac_spectrum_occupancy = -1;
 static int hf_fac_spectrum_occupancy_e = -1;
 static int hf_fac_depth = -1;
+static int hf_fac_depth_e = -1;
 static int hf_fac_msc_mode = -1;
 static int hf_fac_msc_mode_e = -1;
 static int hf_fac_sdc_mode = -1;
@@ -71,8 +72,14 @@ static const value_string so_e_vals[] = {
 };
 
 static const value_string depth_vals[] = {
-	{ 0,	"long" },
-	{ 1,	"short" },
+	{ 0,	"long (2 s)" },
+	{ 1,	"short (400 ms)" },
+	{ 0,	NULL }
+};
+
+/* robustness mode E */
+static const value_string depth_e_vals[] = {
+	{ 0,	"600 ms" },
 	{ 0,	NULL }
 };
 
@@ -84,9 +91,23 @@ static const value_string msc_mode_vals[] = {
 	{ 0,	NULL }
 };
 
+/* robustness mode E */
+static const value_string msc_mode_e_vals[] = {
+	{ 0,	"16-QAM" },
+	{ 3,	"4-QAM" },
+	{ 0,	NULL }
+};
+
 static const value_string sdc_mode_vals[] = {
 	{ 0,	"16-QAM" },
 	{ 1,	"4-QAM" },
+	{ 0,	NULL }
+};
+
+/* robustness mode E */
+static const value_string sdc_mode_e_vals[] = {
+	{ 0,	"4-QAM, code rate 0.5" },
+	{ 1,	"4-QAM, code rate 0.25" },
 	{ 0,	NULL }
 };
 
@@ -259,6 +280,11 @@ proto_register_drm_fac(int proto _U_)
       FT_UINT8, BASE_DEC, VALS(depth_vals), 0,
       "Interleaver Depth", HFILL}
      },
+    {&hf_fac_depth_e,
+     {"Interleaver Depth", "drm-fac.interleaver_depth",
+      FT_UINT8, BASE_DEC, VALS(depth_e_vals), 0,
+      "Interleaver Depth (robustness mode E)", HFILL}
+     },
     {&hf_fac_msc_mode,
      {"MSC Mode", "drm-fac.msc_mode",
       FT_UINT8, BASE_DEC, VALS(msc_mode_vals), 0,
@@ -266,7 +292,7 @@ proto_register_drm_fac(int proto _U_)
      },
     {&hf_fac_msc_mode_e,
      {"MSC Mode", "drm-fac.msc_mode",
-      FT_UINT8, BASE_DEC, NULL, 0,
+      FT_UINT8, BASE_DEC, VALS(msc_mode_e_vals), 0,
       "MSC Mode (robustness mode E coding)", HFILL}
      },
     {&hf_fac_sdc_mode,
@@ -276,7 +302,7 @@ proto_register_drm_fac(int proto _U_)
      },
     {&hf_fac_sdc_mode_e,
      {"SDC Mode", "drm-fac.sdc_mode",
-      FT_UINT8, BASE_DEC, NULL, 0,
+      FT_UINT8, BASE_DEC, VALS(sdc_mode_e_vals), 0,
       "SDC Mode (robustness mode E coding)", HFILL}
      },
     {&hf_fac_nservices,
@@ -337,7 +363,7 @@ proto_register_drm_fac(int proto _U_)
     {&hf_fac_frame_number,
      {"Frame Number", "drm-fac.frame_number",
       FT_UINT8, BASE_DEC, NULL, 0,
-      "FAC Frame Number in the super frame (SDC only in Frame 0)", HFILL}
+      "Logical frame number in the super frame (SDC only in Frame 0)", HFILL}
      },
     {&hf_fac_afs_index_valid,
      {"AFS Index Valid", "drm-fac.afs_index_valid",
@@ -405,9 +431,9 @@ dissect_fac(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
   unsigned len = tvb_captured_length(tvb);
   const uint8_t *crc_buf;
   bool crc_ok;
-  bool rm;
-  unsigned expected;
-  uint8_t b0, b1, identity;
+  bool rm, toggle;
+  unsigned expected, frame_no;
+  uint8_t b0, b1, b2, identity;
   drm_data_t *drm_data = get_drm_data(pinfo);
 
   if (len == 0) { /* in the RSCI, fac_ can be empty when rx not synced */
@@ -432,7 +458,21 @@ dissect_fac(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
   }
 
   b1 = tvb_get_uint8(tvb, 1);
-  if (drm_data != NULL) {
+  b2 = tvb_get_uint8(tvb, 2);
+  toggle = (b2 & 0x20) != 0;
+
+  /* A corrupt FAC must not change how the rest of the capture decodes. */
+  crc_buf = tvb_memdup(pinfo->pool, tvb, 0, len);
+  crc_ok = crc_drm((const char *)crc_buf, len, 8, 0x11d, 1) == 0x3b;
+
+  if (drm_data != NULL && crc_ok && len == expected) {
+    uint8_t recon = (uint8_t)(((b1 & 0x01) << 2) | (b2 >> 6));
+    /* A reconfiguration index counting down to 0 means the next
+     * configuration is now in force: what the SDC said about the old
+     * streams no longer holds. */
+    if (drm_data->recon_index != 0 && recon == 0)
+      drm_forget_streams(drm_data);
+    drm_data->recon_index = recon;
     drm_data->rm_flag = rm;
     drm_data->spectral_occupancy = (b0 >> 1) & 0x07;
     drm_data->interleaver_depth = b0 & 1;
@@ -443,8 +483,22 @@ dissect_fac(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
   proto_tree_add_bits_item(fac_tree, hf_fac_layer, tvb, 0, 1, ENC_BIG_ENDIAN);
   proto_tree_add_bits_item(fac_tree, hf_fac_identity, tvb, 1, 2, ENC_BIG_ENDIAN);
   identity = (b0 >> 5) & 0x3;
-  ci = proto_tree_add_uint(fac_tree, hf_fac_frame_number, tvb, 0, 1,
-      identity == 3 ? 0 : identity);
+  /* Modes A-D have 3 logical frames per super frame, mode E has 4. In
+   * mode E both intermediate frames have identity 1, and the toggle flag
+   * (0 in the first and third frame, 1 in the second and fourth) tells
+   * them apart. */
+  switch (identity) {
+    case 1:
+      frame_no = (rm && !toggle) ? 2 : 1;
+      break;
+    case 2:
+      frame_no = rm ? 3 : 2;
+      break;
+    default:
+      frame_no = 0;
+      break;
+  }
+  ci = proto_tree_add_uint(fac_tree, hf_fac_frame_number, tvb, 0, 1, frame_no);
   proto_item_set_generated(ci);
   if (identity == 0 || identity == 3) {
     ci = proto_tree_add_boolean(fac_tree, hf_fac_afs_index_valid, tvb, 0, 1, identity == 0);
@@ -453,7 +507,7 @@ dissect_fac(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
   proto_tree_add_bits_item(fac_tree, hf_fac_rm_flag, tvb, 3, 1, ENC_BIG_ENDIAN);
   proto_tree_add_bits_item(fac_tree, rm ? hf_fac_spectrum_occupancy_e : hf_fac_spectrum_occupancy,
       tvb, 4, 3, ENC_BIG_ENDIAN);
-  proto_tree_add_bits_item(fac_tree, hf_fac_depth, tvb, 7, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_bits_item(fac_tree, rm ? hf_fac_depth_e : hf_fac_depth, tvb, 7, 1, ENC_BIG_ENDIAN);
   proto_tree_add_bits_item(fac_tree, rm ? hf_fac_msc_mode_e : hf_fac_msc_mode, tvb, 8, 2, ENC_BIG_ENDIAN);
   proto_tree_add_bits_item(fac_tree, rm ? hf_fac_sdc_mode_e : hf_fac_sdc_mode, tvb, 10, 1, ENC_BIG_ENDIAN);
   proto_tree_add_bits_item(fac_tree, hf_fac_nservices, tvb, 11, 4, ENC_BIG_ENDIAN);
@@ -465,8 +519,6 @@ dissect_fac(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
   if (rm && len >= FAC_LEN_E)
     dissect_fac_service(tvb, fac_tree, 64, 2);
 
-  crc_buf = tvb_memdup(pinfo->pool, tvb, 0, len);
-  crc_ok = crc_drm((const char *)crc_buf, len, 8, 0x11d, 1) == 0x3b;
   ci = proto_tree_add_item(fac_tree, hf_fac_crc, tvb, len - 1, 1, ENC_BIG_ENDIAN);
   proto_item_append_text(ci, crc_ok ? " (Ok)" : " (bad)");
   if (!crc_ok)

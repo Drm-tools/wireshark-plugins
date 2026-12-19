@@ -10,6 +10,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include "reassemble2.h"
 
 typedef struct _packet_stream_t {
@@ -33,7 +34,11 @@ typedef struct _stream_t {
   packet_stream_t data_services[4];
 } stream_t;
 
-/* What the FAC and SDC have signalled so far for one multiplex. */
+/* Longest SDC type 0 body we keep: protection byte + 4 stream descriptions */
+#define DRM_MUX_DESC_MAX (1 + 4 * 3)
+
+/* What the FAC and SDC have signalled so far for one multiplex.
+ * Only FAC blocks and SDC blocks with a good CRC change it. */
 typedef struct _drm_data_t {
   uint16_t maj, min;
   uint8_t robm;
@@ -42,8 +47,20 @@ typedef struct _drm_data_t {
   int interleaver_depth;
   int msc_mode;
   int sdc_mode;
+  uint8_t recon_index;        /* FAC reconfiguration index, last seen */
+  uint8_t mux_desc_len;       /* SDC type 0 (this configuration), last seen */
+  uint8_t mux_desc[DRM_MUX_DESC_MAX];
   stream_t stream_data[4];
 } drm_data_t;
+
+/* Forget everything the SDC said about the streams, e.g. when the
+ * multiplex is reconfigured. The next SDC block describes them again. */
+static inline void
+drm_forget_streams(drm_data_t *d)
+{
+  memset(d->stream_data, 0, sizeof(d->stream_data));
+  d->mux_desc_len = 0;
+}
 
 /* First-pass reassembly state for one packet id of one packet mode stream. */
 typedef struct _packet_flow_t {

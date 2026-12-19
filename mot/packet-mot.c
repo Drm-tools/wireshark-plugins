@@ -264,6 +264,12 @@ proto_register_mot(void)
 void
 proto_reg_handoff_mot(void)
 {
+  /* The list comes from the drm-di plugin. Without it there is nothing
+   * to attach to, and heur_dissector_add() would report a dissector bug. */
+  if (find_heur_dissector_list("drm-packet-mode") == NULL) {
+    ws_info("MOT: the drm-di plugin is not loaded, MOT over DRM packet mode is not available");
+    return;
+  }
   heur_dissector_add("drm-packet-mode", dissect_mot,
       "MOT over DRM packet mode", "mot_drm_packet_mode", proto_mot, HEURISTIC_ENABLE);
 }

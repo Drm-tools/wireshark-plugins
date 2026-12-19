@@ -158,11 +158,67 @@ dissect_tist(tvbuff_t *tvb, unsigned offset, proto_tree *tree)
   proto_item_set_generated(ti);
 }
 
+/* One tag item. item_tvb holds exactly the item's value, so a short item
+ * throws here instead of reading the header of the next one. */
+static void
+dissect_di_item(tvbuff_t *tvb, tvbuff_t *item_tvb, unsigned offset, const char *tag,
+    packet_info *pinfo, proto_tree *di_tree, proto_item *ti, drm_data_t *drm_data)
+{
+  unsigned bytes = tvb_reported_length(item_tvb);
+
+  if (strcmp(tag, "*ptr") == 0) {
+    if (bytes != 8) {
+      proto_tree_add_expert_format(di_tree, pinfo, &ei_di_bad_length, item_tvb, 0, bytes,
+          "*ptr is %u bytes long, expected 8", bytes);
+      return;
+    }
+    drm_data->maj = tvb_get_ntohs(item_tvb, 4);
+    drm_data->min = tvb_get_ntohs(item_tvb, 6);
+    char *prot = (char *)tvb_get_string_enc(pinfo->pool, item_tvb, 0, 4, ENC_ASCII);
+    proto_item_append_text(ti, " %s rev %u.%u", prot, drm_data->maj, drm_data->min);
+  } else if (strcmp(tag, "robm") == 0) {
+    if (bytes == 1) {
+      drm_data->robm = tvb_get_uint8(item_tvb, 0);
+      proto_tree_add_item(di_tree, hf_di_robm, item_tvb, 0, 1, ENC_BIG_ENDIAN);
+    } else if (bytes == 0) {
+      proto_tree_add_protocol_format(di_tree, proto_drm_di, item_tvb, 0, 0,
+          "robm (not synced)");
+    } else {
+      proto_tree_add_expert_format(di_tree, pinfo, &ei_di_bad_length, item_tvb, 0, bytes,
+          "robm is %u bytes long, expected 1", bytes);
+    }
+  } else if (strcmp(tag, "tist") == 0) {
+    if (bytes == 8)
+      dissect_tist(item_tvb, 0, di_tree);
+    else
+      proto_tree_add_expert_format(di_tree, pinfo, &ei_di_bad_length, item_tvb, 0, bytes,
+          "tist is %u bytes long, expected 8", bytes);
+  } else if (strcmp(tag, "dlfc") == 0) {
+    if (bytes == 4)
+      proto_tree_add_item(di_tree, hf_di_dlfc, item_tvb, 0, 4, ENC_BIG_ENDIAN);
+    else
+      proto_tree_add_expert_format(di_tree, pinfo, &ei_di_bad_length, item_tvb, 0, bytes,
+          "dlfc is %u bytes long, expected 4", bytes);
+  } else if (strcmp(tag, "info") == 0) {
+    proto_tree_add_item(di_tree, hf_di_info, item_tvb, 0, bytes, ENC_UTF_8);
+  } else {
+    /* An empty item makes its dissector return 0 even when it has
+     * added an "(not synced)" entry, so only label unknown tags. */
+    if (!dissector_try_string_with_data(di_dissector_table, tag, item_tvb,
+            pinfo, di_tree, true, NULL) &&
+        dissector_get_string_handle(di_dissector_table, tag) == NULL) {
+      proto_tree_add_protocol_format(di_tree, proto_drm_di, tvb, offset, bytes,
+          "%s", tag);
+    }
+  }
+}
+
 static int
 dissect_di(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
   proto_tree *di_tree;
-  volatile unsigned offset = 0;  /* changed across TRY/CATCH below */
+  unsigned offset = 0;
+  unsigned len = tvb_captured_length(tvb);
   proto_item *ti;
   drm_data_t *drm_data;
 
@@ -176,58 +232,37 @@ dissect_di(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
   ti = proto_tree_add_item(tree, proto_drm_di, tvb, 0, -1, ENC_NA);
   di_tree = proto_item_add_subtree(ti, ett_di);
 
-  while (offset < tvb_captured_length(tvb)) {
-    char *tag = (char *)tvb_get_string_enc(pinfo->pool, tvb, offset, 4, ENC_ASCII);
-    uint32_t bits = tvb_get_ntohl(tvb, offset + 4);
-    uint32_t bytes = bits / 8 + ((bits % 8) ? 1 : 0);
-    offset += 8;
-    if (strcmp(tag, "*ptr") == 0) {
-      drm_data->maj = tvb_get_ntohs(tvb, offset + 4);
-      drm_data->min = tvb_get_ntohs(tvb, offset + 6);
-      char *prot = (char *)tvb_get_string_enc(pinfo->pool, tvb, offset, 4, ENC_ASCII);
-      proto_item_append_text(ti, " %s rev %u.%u", prot, drm_data->maj, drm_data->min);
-    } else if (strcmp(tag, "robm") == 0) {
-      if (bytes == 1) {
-        drm_data->robm = tvb_get_uint8(tvb, offset);
-        proto_tree_add_item(di_tree, hf_di_robm, tvb, offset, 1, ENC_BIG_ENDIAN);
-      } else {
-        proto_tree_add_protocol_format(di_tree, proto_drm_di, tvb, offset, bytes,
-            "robm (not synced)");
-      }
-    } else if (strcmp(tag, "tist") == 0) {
-      if (bytes == 8)
-        dissect_tist(tvb, offset, di_tree);
-      else
-        proto_tree_add_expert_format(di_tree, pinfo, &ei_di_bad_length, tvb, offset, bytes,
-            "tist is %u bytes long, expected 8", bytes);
-    } else if (strcmp(tag, "dlfc") == 0) {
-      if (bytes == 4)
-        proto_tree_add_item(di_tree, hf_di_dlfc, tvb, offset, 4, ENC_BIG_ENDIAN);
-      else
-        proto_tree_add_expert_format(di_tree, pinfo, &ei_di_bad_length, tvb, offset, bytes,
-            "dlfc is %u bytes long, expected 4", bytes);
-    } else if (strcmp(tag, "info") == 0) {
-      proto_tree_add_item(di_tree, hf_di_info, tvb, offset, bytes, ENC_UTF_8);
-    } else {
-      tvbuff_t *next_tvb = tvb_new_subset_length(tvb, offset, bytes);
-      /* Every tag item has its own length, so a malformed one must not
-       * stop the items after it (the MSC streams, typically) from being
-       * dissected. */
-      TRY {
-        /* An empty item makes its dissector return 0 even when it has
-         * added an "(not synced)" entry, so only label unknown tags. */
-        if (!dissector_try_string_with_data(di_dissector_table, tag, next_tvb,
-                pinfo, di_tree, true, NULL) &&
-            dissector_get_string_handle(di_dissector_table, tag) == NULL) {
-          proto_tree_add_protocol_format(di_tree, proto_drm_di, tvb, offset, bytes,
-              "%s", tag);
-        }
-      }
-      CATCH_NONFATAL_ERRORS {
-        show_exception(next_tvb, pinfo, di_tree, EXCEPT_CODE, GET_MESSAGE);
-      }
-      ENDTRY;
+  while (offset < len) {
+    char *tag;
+    uint32_t bits, bytes;
+
+    if (len - offset < 8) {
+      proto_tree_add_expert_format(di_tree, pinfo, &ei_di_bad_length, tvb, offset,
+          len - offset, "Truncated tag item header");
+      break;
     }
+    tag = (char *)tvb_get_string_enc(pinfo->pool, tvb, offset, 4, ENC_ASCII);
+    bits = tvb_get_ntohl(tvb, offset + 4);
+    bytes = bits / 8 + ((bits % 8) ? 1 : 0);
+    offset += 8;
+    if (bytes > len - offset)
+      proto_tree_add_expert_format(di_tree, pinfo, &ei_di_bad_length, tvb, offset - 8,
+          len - offset + 8, "%s claims %u bytes, but only %u are left in the tag packet",
+          tag, bytes, len - offset);
+    /* Every tag item has its own length, so a malformed one must not
+     * stop the items after it (the MSC streams, typically) from being
+     * dissected. The sub-tvb throws, inside the TRY, if the item runs
+     * past the end of the packet. */
+    TRY {
+      tvbuff_t *item_tvb = tvb_new_subset_length(tvb, offset, bytes);
+      dissect_di_item(tvb, item_tvb, offset, tag, pinfo, di_tree, ti, drm_data);
+    }
+    CATCH_NONFATAL_ERRORS {
+      show_exception(tvb, pinfo, di_tree, EXCEPT_CODE, GET_MESSAGE);
+    }
+    ENDTRY;
+    if (bytes > len - offset)
+      break;
     offset += bytes;
   }
   return tvb_captured_length(tvb);
@@ -270,8 +305,18 @@ tpl_is_drm(tvbuff_t *tvb)
 static int
 dissect_tpl_drm(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 {
-  if (tpl_handle != NULL)
-    call_dissector_with_data(tpl_handle, tvb, pinfo, tree, data);
+  /* The in-tree TPL dissector throws at the first tag item that runs past
+   * the end of the packet; catch that so DRM-DI, which copes with such
+   * items one at a time, still runs. */
+  if (tpl_handle != NULL) {
+    TRY {
+      call_dissector_with_data(tpl_handle, tvb, pinfo, tree, data);
+    }
+    CATCH_NONFATAL_ERRORS {
+      show_exception(tvb, pinfo, tree, EXCEPT_CODE, GET_MESSAGE);
+    }
+    ENDTRY;
+  }
 
   /* call_dissector_only(): when DRM-DI is disabled, add nothing. */
   if (tpl_is_drm(tvb))

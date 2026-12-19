@@ -14,7 +14,8 @@
  * Every data entity dissector below is handed a tvb that starts at the byte
  * holding the 4-bit entity type: its low nibble is the first 4 bits of the
  * entity body, followed by "length" whole bytes. The version flag of the
- * entity header comes in as data (a const uint8_t *).
+ * entity header, and whether the entity may change the multiplex state,
+ * come in as data (a const sdc_entity_ctx_t *, or NULL).
  */
 
 #include <epan/packet.h>
@@ -194,10 +195,28 @@ void MjdToDate(uint32_t Mjd, uint32_t *Year, uint32_t *Month, uint32_t *Day)
     *Year = 100 * (C - 49) + Y + J;
 }
 
+typedef struct {
+  uint8_t version;     /* entity header version flag: 1 = next configuration */
+  bool update_state;   /* the SDC block's CRC is good */
+} sdc_entity_ctx_t;
+
 static unsigned
 entity_version(void *data)
 {
-  return data ? *(const uint8_t *)data : 0;
+  return data ? ((const sdc_entity_ctx_t *)data)->version : 0;
+}
+
+/* The multiplex state an entity describing this configuration may write
+ * to, or NULL: entities for the next configuration, entities from an SDC
+ * block with a bad CRC, and the RSCI sdci item leave the state alone. */
+static drm_data_t *
+entity_state(packet_info *pinfo, void *data)
+{
+  const sdc_entity_ctx_t *ctx = (const sdc_entity_ctx_t *)data;
+
+  if (ctx == NULL || !ctx->update_state || ctx->version != 0)
+    return NULL;
+  return get_drm_data(pinfo);
 }
 
 static const char *
@@ -526,6 +545,43 @@ proto_register_drm_sdc(int proto _U_)
       "SDC Element Type", proto_drm_sdc, FT_UINT8, BASE_DEC);
 }
 
+/* Before any entity of a good SDC block is dissected: if its type 0 entity
+ * for this configuration differs from the last one seen, the streams have
+ * changed, so drop what earlier type 5, 9 and 14 entities said about them.
+ * Doing this first keeps the result independent of the entity order. */
+static void
+sdc_check_mux_desc(tvbuff_t *tvb, packet_info *pinfo, unsigned crcp)
+{
+  drm_data_t *state = get_drm_data(pinfo);
+  unsigned offset = 1;
+
+  if (state == NULL)
+    return;
+  while (offset + 1 < crcp) {
+    uint8_t hdr = tvb_get_uint8(tvb, offset);
+    unsigned body = hdr >> 1;
+    uint8_t type = tvb_get_uint8(tvb, offset + 1) >> 4;
+
+    if ((hdr == 0 && type == 0) || offset + 2 + body > crcp)
+      return;
+    if (type == 0 && (hdr & 1) == 0) {
+      /* the type 0 entity proper: type byte (with protection levels)
+       * and body, as dissect_type0() sees it */
+      unsigned len = body + 1;
+      if (len > DRM_MUX_DESC_MAX)
+        return;
+      if (state->mux_desc_len != len ||
+          tvb_memeql(tvb, offset + 1, state->mux_desc, len) != 0) {
+        drm_forget_streams(state);
+        tvb_memcpy(tvb, state->mux_desc, offset + 1, len);
+        state->mux_desc_len = (uint8_t)len;
+      }
+      return;
+    }
+    offset += body + 2;
+  }
+}
+
 /* sdc_ tag: rfu 4 bits, AFS index 4 bits, data field, CRC 16 bits.
  * Each data entity: length 7 bits (whole bytes after the first 4 body
  * bits), version flag 1 bit, type 4 bits, body 4 bits + length bytes.
@@ -559,13 +615,23 @@ dissect_sdc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
   }
   crcp = len - 2;
 
+  /* Check the CRC first: a corrupt SDC block is still shown, but must not
+   * change how the rest of the capture decodes. */
+  crc_buf = tvb_memdup(pinfo->pool, tvb, 0, len);
+  crc_ok = crc_drm((const char *)crc_buf, len, 16, 0x11021, 1) == 0xe2f0;
+  if (crc_ok)
+    sdc_check_mux_desc(tvb, pinfo, crcp);
+
   proto_tree_add_item(sdc_tree, hf_sdc_afs_index, tvb, offset, 1, ENC_BIG_ENDIAN);
   offset += 1;
   while (offset < crcp) {
     uint8_t hdr = tvb_get_uint8(tvb, offset);
-    uint8_t version = hdr & 1;
     unsigned body = hdr >> 1;
     uint8_t type;
+    sdc_entity_ctx_t ctx;
+
+    ctx.version = hdr & 1;
+    ctx.update_state = crc_ok;
 
     if (offset + 1 >= crcp) {
       /* a single byte before the CRC can only be padding */
@@ -587,15 +653,13 @@ dissect_sdc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
     proto_item_set_hidden(ci);
     offset++;
     next_tvb = tvb_new_subset_length(tvb, offset, body + 1);
-    if (!dissector_try_uint_with_data(sdc_dissector_table, type, next_tvb, pinfo, sdc_tree, true, &version)) {
+    if (!dissector_try_uint_with_data(sdc_dissector_table, type, next_tvb, pinfo, sdc_tree, true, &ctx)) {
       proto_tree_add_protocol_format(sdc_tree, proto_drm_sdc, tvb, offset, body + 1,
           "Type %u", type);
     }
     offset += body + 1;
   }
 
-  crc_buf = tvb_memdup(pinfo->pool, tvb, 0, len);
-  crc_ok = crc_drm((const char *)crc_buf, len, 16, 0x11021, 1) == 0xe2f0;
   ci = proto_tree_add_item(sdc_tree, hf_sdc_crc, tvb, crcp, 2, ENC_BIG_ENDIAN);
   proto_item_append_text(ci, " (%s)", crc_ok ? "Ok" : "bad");
   if (!crc_ok)
@@ -791,15 +855,24 @@ dissect_type5(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
   unsigned offset = 0;
   uint8_t n = tvb_get_uint8(tvb, 1);
   bool packet_mode = (n & 0x80) != 0;
-  drm_data_t *drm_data = get_drm_data(pinfo);
+  drm_data_t *state = entity_state(pinfo, data);
 
-  if (drm_data == NULL)
+  if (get_drm_data(pinfo) == NULL)
     return 0;
-  if (entity_version(data) == 0) {
+  /* Only an entity long enough for every field it sets changes the state;
+   * a truncated one (which throws below) leaves the state as it was. */
+  if (state != NULL && tvb_captured_length(tvb) >= (packet_mode ? 3u : 2u)) {
     uint8_t s = tvb_get_uint8(tvb, 0) & 0x03;
-    stream_t *sd = &drm_data->stream_data[s];
+    stream_t *sd = &state->stream_data[s];
+    /* a stream that changes between audio and data, or between packet
+     * and synchronous mode, starts afresh (except for a type 14 entity
+     * that may have come earlier in the same block) */
+    if (!sd->valid || sd->audio_not_data || sd->packet_mode_indicator != packet_mode) {
+      bool fec = sd->packet_fec;
+      memset(sd, 0, sizeof(*sd));
+      sd->packet_fec = fec;
+    }
     sd->valid = true;
-    sd->audio_not_data = false;
     sd->packet_mode_indicator = packet_mode;
     sd->enhancement_flag = (n & 0x08) != 0;
     if (packet_mode) {
@@ -967,18 +1040,23 @@ dissect_type9(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 {
   proto_tree *sub_tree;
   proto_item *ti;
-  drm_data_t *drm_data = get_drm_data(pinfo);
+  drm_data_t *state = entity_state(pinfo, data);
   uint8_t n = tvb_get_uint8(tvb, 1);
   uint8_t coding = (n & 0xc0) >> 6;
   uint8_t rate = n & 0x07;
   const char *rate_str;
 
-  if (drm_data == NULL)
+  if (get_drm_data(pinfo) == NULL)
     return 0;
-  if (entity_version(data) == 0) {
+  if (state != NULL && tvb_captured_length(tvb) >= 3) {
     uint8_t s = tvb_get_uint8(tvb, 0) & 0x03;
     uint8_t n2 = tvb_get_uint8(tvb, 2);
-    stream_t *sd = &drm_data->stream_data[s];
+    stream_t *sd = &state->stream_data[s];
+    /* nothing a data stream description said applies to an audio stream
+     * (packet_fec is only cleared on reconfiguration, see type 14) */
+    bool fec = sd->packet_fec;
+    memset(sd, 0, sizeof(*sd));
+    sd->packet_fec = fec;
     sd->valid = true;
     sd->audio_not_data = true;
     sd->audio_coding = coding;
@@ -1257,11 +1335,13 @@ dissect_type14(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 {
   proto_tree *sub_tree;
   proto_item *ti;
-  drm_data_t *drm_data = get_drm_data(pinfo);
+  drm_data_t *state = entity_state(pinfo, data);
   uint8_t s = (tvb_get_uint8(tvb, 0) >> 2) & 0x03;
 
-  if (drm_data != NULL && entity_version(data) == 0)
-    drm_data->stream_data[s].packet_fec = true;
+  /* cleared again when the multiplex is reconfigured or its description
+   * changes (drm_forget_streams) */
+  if (state != NULL)
+    state->stream_data[s].packet_fec = true;
   ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, -1,
       "Type 14: packet stream FEC for stream %u, %s configuration", s, config_text(data));
   sub_tree = proto_item_add_subtree(ti, ett_type14);
@@ -1284,8 +1364,10 @@ dissect_sdci(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_
 
     ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, -1, "sdci");
     sdci_tree = proto_item_add_subtree(ti, ett_sdci);
-    /* Same layout as an SDC type 0 body, always for this configuration. */
-    dissect_type0(tvb, pinfo, sdci_tree, NULL);
+    /* Same layout as an SDC type 0 body, always for this configuration.
+     * It has no CRC of its own, so it does not change the state. */
+    sdc_entity_ctx_t ctx = { 0, false };
+    dissect_type0(tvb, pinfo, sdci_tree, &ctx);
   }
   return tvb_captured_length(tvb);
 }

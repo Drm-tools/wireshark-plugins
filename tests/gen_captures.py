@@ -7,10 +7,14 @@ Usage: gen_captures.py OUTDIR
                    an audio stream with text, and a packet mode stream
                    carrying a MOT directory across two frames; then an
                    RSCI frame with GPS, signal and receiver status items
-  modee.pcap       robustness mode E: 15-byte FAC, xHE-AAC
+  modee.pcap       robustness mode E: one super frame of four 15-byte
+                   FACs, xHE-AAC
   evil_seq.pcap    500 one-byte packets in one stream tag
   evil_reasm.pcap  data unit made of packets of different sizes
   evil_ci.pcap     continuity index gap inside a data unit
+  badcrc.pcap      FAC and SDC with bad CRCs, which must not change state
+  reconfig.pcap    packet FEC, a reconfiguration, then a smaller multiplex
+  badtag.pcap      last tag item runs past the end of the packet
 """
 import struct, sys, os
 
@@ -61,25 +65,26 @@ def pcap(path, payloads):
             f.write(eth)
 
 # ---------------------------------------------------------------- DRM bits
-def fac(identity, nserv, services, rm=0, so=3, toggle=0, msc_mode=0, sdc_mode=0):
+def fac(identity, nserv, services, rm=0, so=3, toggle=0, msc_mode=0, sdc_mode=0,
+        recon=0, bad_crc=False):
     b = Bits()
     b.put(0, 1).put(identity, 2).put(rm, 1).put(so, 3).put(0, 1)
-    b.put(msc_mode, 2).put(sdc_mode, 1).put(nserv, 4).put(0, 3).put(toggle, 1).put(0, 1)
+    b.put(msc_mode, 2).put(sdc_mode, 1).put(nserv, 4).put(recon, 3).put(toggle, 1).put(0, 1)
     for (sid, short, lang, is_data, desc) in services:
         b.put(sid, 24).put(short, 2).put(0, 1).put(lang, 4).put(is_data, 1).put(desc, 5).put(0, 1).put(0, 6)
     if rm:
         b.put(0, 4)  # alignment
     d = b.bytes()
-    return d + bytes([crc8(d)])
+    return d + bytes([crc8(d) ^ (0xff if bad_crc else 0)])
 
 def entity(etype, version, nibble, body):
     length = len(body)
     return bytes([(length << 1) | version, (etype << 4) | nibble]) + body
 
-def sdc(afs, entities, total=60):
+def sdc(afs, entities, total=60, bad_crc=False):
     data = bytes([afs & 0xf]) + b''.join(entities)
     data = data + bytes(max(0, total - len(data)))
-    return data + struct.pack('>H', crc16(data))
+    return data + struct.pack('>H', crc16(data) ^ (0xffff if bad_crc else 0))
 
 def type0(prot_a, prot_b, streams):
     body = b''.join(((a << 12) | b).to_bytes(3, 'big') for a, b in streams)
@@ -117,6 +122,9 @@ def type11_drm(short, sid, freqs_khz):
     for f in freqs_khz:
         body += struct.pack('>H', f)
     return entity(11, 0, short << 1, body)
+
+def type14(stream, r, c, plen):
+    return entity(14, 0, stream << 2, bytes([r, c, plen]))
 
 def type12(short, lang, cc):
     return entity(12, 0, short << 2, lang.encode() + cc.encode())
@@ -220,13 +228,88 @@ def normal():
     return pk
 
 def modee():
+    # one super frame of four logical frames: identity 0, 1, 1, 2, told
+    # apart in the middle by the toggle flag (0 1 0 1)
     svc = [(0xABCDEF, 0, 5, 0, 10), (0x111111, 1, 0, 1, 0)]
-    f = fac(0, 9, svc, rm=1, so=0, toggle=1)
-    assert len(f) == 15
     ent = [type0(1, 1, [(0, 500)]), type9(0, 0, 3, 0, 2, 7, 0, b'\x12\x34')]
-    t = ptr('DMDI') + tag('dlfc', b'\0\0\0\7') + tag('fac_', f) + tag('sdc_', sdc(0, ent, 40)) + tag('robm', b'\x04')
-    t += tag('str0', bytes(500))
-    return [af(t, 7)]
+    pk = []
+    for n, (ident, toggle) in enumerate([(0, 0), (1, 1), (1, 0), (2, 1)]):
+        f = fac(ident, 9, svc, rm=1, so=0, toggle=toggle)
+        assert len(f) == 15
+        t = ptr('DMDI') + tag('dlfc', struct.pack('>I', 7 + n)) + tag('fac_', f)
+        if n == 0:
+            t += tag('sdc_', sdc(0, ent, 40))
+        t += tag('robm', b'\x04') + tag('str0', bytes(500))
+        pk.append(af(t, 7 + n))
+    return pk
+
+# A stream described as packet mode (stream 1, plen 8, one packet per data
+# unit) and an audio stream 0, for the state tests below.
+BC_PLEN = 8
+BC_SVC = [(0x123456, 0, 5, 0, 9), (0x123457, 1, 0, 1, 0)]
+
+def bc_str1(n):
+    return b''.join(pm_packet(1, 1, 0, (3 * n + k) % 8, bytes([0x40 + k]) * 4, BC_PLEN)
+                    for k in range(3))
+
+def bc_good_entities():
+    return [type0(0, 1, [(0, 200), (0, 3 * (BC_PLEN + 3))]),
+            type9(0, 0, 0, 1, 2, 3, 0),
+            type5_packet(1, 1, 0, 0, 0, BC_PLEN)]
+
+def bc_frame(n, fac_item, sdc_item, with_str1=True):
+    t = ptr('DMDI') + tag('dlfc', struct.pack('>I', n)) + tag('fac_', fac_item)
+    if sdc_item is not None:
+        t += tag('sdc_', sdc_item)
+    t += tag('robm', b'\x00') + tag('str0', bytes(200))
+    if with_str1:
+        t += tag('str1', bc_str1(n))
+    return af(t, n)
+
+def badcrc():
+    # A FAC and an SDC with bad CRCs must not change the multiplex state:
+    # frame 2 claims hierarchical modulation (FAC) and an audio stream 1
+    # (SDC); frame 3 repeats the bad FAC next to a good SDC, whose type 0
+    # must still be read as non-hierarchical.
+    bad_ent = [type0(0, 1, [(0, 200), (0, 3 * (BC_PLEN + 3))]),
+               type9(1, 1, 0, 0, 0, 3, 0)]
+    return [
+        bc_frame(0, fac(0, 6, BC_SVC[:1]), sdc(0, bc_good_entities(), 40)),
+        bc_frame(1, fac(1, 6, BC_SVC[:1], msc_mode=1, bad_crc=True),
+                 sdc(0, bad_ent, 40, bad_crc=True)),
+        bc_frame(2, fac(0, 6, BC_SVC[:1], msc_mode=1, bad_crc=True),
+                 sdc(0, bc_good_entities(), 40)),
+    ]
+
+def reconfig():
+    # Frame 1: stream 1 uses packet FEC (type 14 before type 5, so the
+    # order matters), so packet mode leaves it alone. Frames 2-3: the FAC
+    # counts down to a reconfiguration. Frame 4: the new configuration
+    # has no FEC, so packet mode decodes stream 1. Frame 5: a type 0
+    # without stream 1 (and after the type 9 for stream 0) drops stream 1,
+    # but keeps stream 0.
+    fec_ent = [type0(0, 1, [(0, 200), (0, 3 * (BC_PLEN + 3))]),
+               type9(0, 0, 0, 1, 2, 3, 0),
+               type14(1, 4, 1, BC_PLEN),
+               type5_packet(1, 1, 0, 0, 0, BC_PLEN)]
+    one_stream = [type9(0, 0, 0, 1, 2, 3, 0), type0(0, 1, [(0, 200)])]
+    svc = BC_SVC[:1]
+    return [
+        bc_frame(0, fac(0, 6, svc), sdc(0, fec_ent, 40)),
+        bc_frame(1, fac(1, 6, svc, recon=2), None),
+        bc_frame(2, fac(2, 6, svc, recon=1), None),
+        bc_frame(3, fac(0, 6, svc, recon=0), sdc(0, bc_good_entities(), 40)),
+        bc_frame(4, fac(0, 4, svc), sdc(0, one_stream, 40)),
+    ]
+
+def badtag():
+    # The last tag item claims 800 bytes but only 2 are there. Wireshark's
+    # own TPL dissector throws at it; DRM-DI must still decode the items
+    # before it.
+    t = ptr('DMDI') + tag('dlfc', b'\0\0\0\1') + tag('fac_', fac(0, 4, BC_SVC[:1]))
+    t += tag('robm', b'\x00\x00') + tag('str0', bytes(16))
+    t += b'xxxx' + struct.pack('>I', 800 * 8) + b'\0\0'
+    return [af(t, 1)]
 
 def evil_seq():
     # packet length 1, 500 packets of 4 bytes in str3, data unit indicator set
@@ -262,5 +345,6 @@ if __name__ == '__main__':
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
     for name, fn in [('normal', normal), ('modee', modee), ('evil_seq', evil_seq),
-                     ('evil_reasm', evil_reasm), ('evil_ci', evil_ci)]:
+                     ('evil_reasm', evil_reasm), ('evil_ci', evil_ci),
+                     ('badcrc', badcrc), ('reconfig', reconfig), ('badtag', badtag)]:
         pcap(os.path.join(out, name + '.pcap'), fn())

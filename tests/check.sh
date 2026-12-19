@@ -32,8 +32,29 @@ expect() {
     echo "FAIL: $1: missing \"$2\""; fail=1
   fi
 }
-"$TSHARK" -r "$DIR/normal.pcap" -V > "$DIR/normal.txt" 2>/dev/null
-"$TSHARK" -r "$DIR/modee.pcap" -V > "$DIR/modee.txt" 2>/dev/null
+reject() {
+  if grep -qF -- "$2" "$DIR/$1.txt"; then
+    echo "FAIL: $1: unexpected \"$2\""; fail=1
+  fi
+}
+# expect_frames capture filter "frame numbers": the frames that match filter
+expect_frames() {
+  got=$("$TSHARK" -r "$DIR/$1.pcap" -Y "$2" -T fields -e frame.number 2>/dev/null | tr '\n' ' ' | sed 's/ $//')
+  if [ "$got" != "$3" ]; then
+    echo "FAIL: $1: frames matching \"$2\" are \"$got\", expected \"$3\""; fail=1
+  fi
+}
+# expect_fields capture field "values": one value per frame
+expect_fields() {
+  got=$("$TSHARK" -r "$DIR/$1.pcap" -T fields -e "$2" 2>/dev/null | tr '\n' ' ' | sed 's/ $//')
+  if [ "$got" != "$3" ]; then
+    echo "FAIL: $1: $2 is \"$got\", expected \"$3\""; fail=1
+  fi
+}
+for c in normal modee badcrc badtag; do
+  "$TSHARK" -r "$DIR/$c.pcap" -V > "$DIR/$c.txt" 2>/dev/null
+done
+"$TSHARK" -r "$DIR/reconfig.pcap" -Y "frame.number==5" -V > "$DIR/reconfig5.txt" 2>/dev/null
 expect normal "Type 1: label for service 0: Rádió Ö"
 expect normal "Type 8: Date & Time 19/12/2026 (61393) 21:30 (local time offset +1.0 h)"
 expect normal "MJD: 61393"
@@ -51,7 +72,31 @@ expect normal "Info: Hello ü"
 expect modee "Robustness: Mode E (4)"
 expect modee "Service parameters 2"
 expect modee "audio sample rate: 48 kHz (7)"
-if grep -q "Malformed" "$DIR/normal.txt" "$DIR/modee.txt"; then
+# mode E: four logical frames per super frame, middle two told apart by
+# the toggle flag; mode E labels for the channel parameters
+expect_fields modee drm-fac.frame_number "0 1 2 3"
+expect modee "Interleaver Depth: 600 ms (0)"
+expect modee "MSC Mode: 16-QAM (0)"
+expect modee "SDC Mode: 4-QAM, code rate 0.5 (0)"
+# a FAC or SDC with a bad CRC is shown but changes nothing
+expect badcrc "Bad FAC CRC"
+expect badcrc "Bad SDC CRC"
+reject badcrc "hierarchical protection"
+reject badcrc "audio in stream 1"
+expect_frames badcrc "drm-packet" "1 2 3"
+# packet FEC (type 14) holds until the reconfiguration, and a smaller
+# multiplex description drops the stream it no longer lists
+expect_frames reconfig "drm-packet" "4"
+expect reconfig5 "stream 1 (not described by SDC)"
+expect reconfig5 "audio in stream 0"
+# a tag item running past the end: DRM-DI still decodes the ones before it
+expect badtag "DRM Fast Access Channel (FAC)"
+expect badtag "xxxx claims 800 bytes, but only 2 are left in the tag packet"
+expect badtag "robm is 2 bytes long, expected 1"
+# packet mode reassembly
+expect_frames evil_ci "drm-packet.ci_gap" "1"
+expect_frames evil_reasm "len(drm-packet.data_unit) == 211" "1"
+if grep -q "Malformed" "$DIR/normal.txt" "$DIR/modee.txt" "$DIR/badcrc.txt"; then
   echo "FAIL: malformed packet in a well-formed capture"; fail=1
 fi
 
