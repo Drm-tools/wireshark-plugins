@@ -381,7 +381,7 @@ dissect_sdc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
   proto_tree *sdc_tree;
   tvbuff_t *next_tvb;
-  proto_item *ti;
+  proto_item *ti, *ci;
   guint offset = 0;
   guint len = tvb_captured_length(tvb);
   const guint8 *crc_buf;
@@ -409,7 +409,7 @@ dissect_sdc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
     guint bytes = tvb_get_uint8(tvb, offset);
     offset++;
     guint8 type = tvb_get_uint8(tvb, offset) >> 4;
-    proto_item *ci = proto_tree_add_item(sdc_tree, hf_sdc_type, tvb, offset, 1, ENC_BIG_ENDIAN);
+    ci = proto_tree_add_item(sdc_tree, hf_sdc_type, tvb, offset, 1, ENC_BIG_ENDIAN);
     proto_item_set_hidden(ci);
     if (drm_data != NULL)
       drm_data->sdc_bytes = bytes;

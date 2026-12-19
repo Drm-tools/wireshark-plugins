@@ -27,6 +27,7 @@
 
 #include "reassemble2.h"
 #include <wsutil/wmem/wmem.h>
+#include <epan/wmem_scopes.h>  /* wmem_file_scope() */
 
 #include <string.h>
 
@@ -79,7 +80,7 @@ int segment_tracker_size(segment_tracker s)
 
 int segment_tracker_ready(segment_tracker s)
 {
-  size_t i;
+  int i;
   if(s==NULL)
     return 0;
   if (s->segments == 0)
@@ -123,7 +124,7 @@ struct _reassembler
 	int ready;
 };
 
-reassembler reassembler_new()
+reassembler reassembler_new(void)
 {
   reassembler r = (reassembler)wmem_alloc0(wmem_file_scope(), sizeof(struct _reassembler));
   r->last_segment_num=-1;
@@ -137,6 +138,7 @@ reassembler reassembler_new()
 
 void reassembler_delete(reassembler r)
 {
+  (void)r;
  /* nothing to do: memory is owned by the wmem file scope */
 }
 

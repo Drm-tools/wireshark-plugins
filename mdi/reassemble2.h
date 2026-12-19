@@ -30,7 +30,7 @@
 
 typedef struct _reassembler* reassembler;
 
-reassembler reassembler_new();
+reassembler reassembler_new(void);
 void reassembler_delete(reassembler r);
 int reassembler_ready(reassembler r);
 void reassembler_add_segment(reassembler r, 
