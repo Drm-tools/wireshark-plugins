@@ -32,7 +32,7 @@
 #include <epan/packet.h>
 #include <epan/prefs.h>
 #include <string.h>
-#include <epan/crcdrm.h>
+#include "crcdrm.h"
 #include "drm-data.h"
 
 /* forward reference */
