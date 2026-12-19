@@ -8,7 +8,7 @@ ported to the modern Wireshark 4.x plugin API.
 
 | Module | Protocols | References |
 |---|---|---|
-| `mdi/` → `drm-di` plugin | DRM MDI/DI, FAC, SDC (data entities 0–12), MSC streams 0–3, DRM packet mode, RSCI | ETSI TS 102 820 (MDI), ETSI ES 201 980 (DRM), ETSI TS 102 349 (RSCI) |
+| `mdi/` → `drm-di` plugin | DRM MDI/DI, FAC, SDC (data entities 0–12 and 14), MSC streams 0–3, DRM packet mode, RSCI | ETSI TS 102 820 (MDI), ETSI ES 201 980 (DRM), ETSI TS 102 349 (RSCI) |
 | `mot/` → `mot` plugin | MOT (Multimedia Object Transfer) data groups, directory, segmentation | ETSI EN 301 234 / DAB MOT |
 
 These plugins dissect the **payload** of the ETSI Distribution & Communication
@@ -27,13 +27,21 @@ UDP → DCP-PFT → DCP-AF → DCP-TPL → DRM-DI → FAC / SDC / MSC → packet
 ```
 
 The MOT plugin attaches heuristically to the `drm-packet-mode` table exposed
-by the DRM packet mode dissector.
+by the DRM packet mode dissector, and only claims data units that are MOT
+data groups with a good CRC.
+
+Other dissectors can hook into the MSC through the heuristic lists
+`drm-msc` (any stream), `drm-msc.audio`, `drm-msc.text` and `drm-msc.data`.
+Each is called with a `drm_msc_ctx_t *` (see `mdi/drm-data.h`) as its data
+argument, giving the stream number and what the SDC said about it.
 
 ## Requirements
 
-- Wireshark **4.4.x** (the plugins must be rebuilt for each major.minor
-  Wireshark version; binary compatibility is not guaranteed across releases
-  and Wireshark refuses to load plugins built for a different version).
+- Wireshark **4.4 or later** (4.4 and 4.6 are both supported; see
+  `mdi/drm-compat.h`). The plugins must be rebuilt for each major.minor
+  Wireshark version: binary compatibility is not guaranteed across
+  releases and Wireshark refuses to load plugins built for a different
+  version. CMake stops with an error if it finds an older Wireshark.
 - Wireshark **development headers** (`WiresharkConfig.cmake` and the include
   tree). Distribution packages often split these into a `-dev`/`-devel`
   package; if you build Wireshark yourself, install them with:
@@ -101,10 +109,26 @@ directory of your Wireshark installation (or use `cmake --install`).
    `DRM Service Data Channel (SDC)` and MSC stream subtrees; display filters
    `drm-di`, `drm-fac`, `drm-sdc`, `drm-msc`, `drm-packet`, `mot` are
    available.
-   
+
 ## Tests
 
-Tested with Wireshark 4.7.3 with [https://github.com/Drm-tools/drm-test-recordings/blob/b569f62b784250cd6e561967928639f06752c3db/SourceForge-migration/DRM%20sample%20recordings/hf.pcap.gz](hf.pcap.gz file) on Manjaro. For build the test used GNU Make rather then ninja.
+`tests/gen_captures.py` writes a set of synthetic DRM captures (MDI with
+FAC, SDC, audio and a packet mode stream carrying MOT, an RSCI frame, a
+robustness mode E frame, and some deliberately hostile packet mode
+streams). `tests/check.sh` generates them and runs `tshark` over each,
+one pass and two, with the installed plugins:
+
+```sh
+tests/check.sh            # or: tests/check.sh /path/to/tshark
+```
+
+It fails if tshark crashes or reports a dissector bug, or if any of a
+list of known-good decodes is missing. The script describes how to run
+the same captures under AddressSanitizer.
+
+The original port was also checked against a real recording,
+[hf.pcap.gz](https://github.com/Drm-tools/drm-test-recordings/blob/b569f62b784250cd6e561967928639f06752c3db/SourceForge-migration/DRM%20sample%20recordings/hf.pcap.gz),
+with Wireshark 4.7.3 on Manjaro (built with GNU Make rather than Ninja).
 
 ## History
 
@@ -113,10 +137,26 @@ Tested with Wireshark 4.7.3 with [https://github.com/Drm-tools/drm-test-recordin
   payload dissectors remained out-of-tree.
 - 2026: ported to the Wireshark 4.4 out-of-tree plugin API (CMake build,
   modern tvbuff/proto/conversation/wmem APIs, new plugin entry points).
-  Protocol decoding logic is unchanged apart from fixes required by the
-  modern API (duplicate field abbreviations, field type/width corrections).
-  The port was verified by API review against the Wireshark 4.4 headers,
-  not by a compile test.
+- 2026: review fixes: packet mode memory safety (heap overflow, reassembly
+  over-read, use after free across files), per-frame multiplex state,
+  field layouts brought in line with ES 201 980 V4 (RM flag, robustness
+  mode E, xHE-AAC), TS 102 349 (RSCI) and TS 102 820 (MDI timestamp), a
+  real heuristic for MOT, and the regression captures in `tests/`.
+
+## Upgrading from 1.0.0
+
+Some names changed in 1.1.0; saved filters, colouring rules or Enabled
+Protocols settings that use them need updating:
+
+- GPS fields moved under `drm-di.rgps.*`: `drm-di.altitude`, `drm-di.speed`
+  and `drm-di.heading` are now `drm-di.rgps.altitude`, `drm-di.rgps.speed`
+  and `drm-di.rgps.heading`.
+- `drm-di.cfre` is an integer in Hz (it was a float in kHz); `drm-di.rser`
+  and `drm-di.cser` are signed.
+- The per-stream heuristic lists `drm-msc.strN.audio|text|data` are
+  replaced by `drm-msc.audio`, `drm-msc.text` and `drm-msc.data`, and the
+  packet mode heuristic `drm_packet_mode_str0`…`str3` by `drm_packet_mode`.
+- `drm-sdc.length` and `drm-sdc.version` were never filled in and are gone.
 
 ## License
 

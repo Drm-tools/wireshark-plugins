@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Generate DRM MDI / RSCI over DCP-AF test captures (pcap, UDP port 9998).
+
+Usage: gen_captures.py OUTDIR
+
+  normal.pcap      MDI frames with FAC, SDC (types 0,1,5,8,9,10,11,12),
+                   an audio stream with text, and a packet mode stream
+                   carrying a MOT directory across two frames; then an
+                   RSCI frame with GPS, signal and receiver status items
+  modee.pcap       robustness mode E: 15-byte FAC, xHE-AAC
+  evil_seq.pcap    500 one-byte packets in one stream tag
+  evil_reasm.pcap  data unit made of packets of different sizes
+  evil_ci.pcap     continuity index gap inside a data unit
+"""
+import struct, sys, os
+
+# ---------------------------------------------------------------- helpers
+def crc_drm(data, bits, gen):
+    ones = (1 << bits) - 1
+    c = ones
+    for b in data:
+        for j in range(7, -1, -1):
+            c <<= 1
+            msb = c >> bits
+            if (msb ^ ((b >> j) & 1)) != 0:
+                c ^= gen
+            c &= ones
+    return c ^ ones
+
+def crc8(d):  return crc_drm(d, 8, 0x11d)
+def crc16(d): return crc_drm(d, 16, 0x11021)
+
+class Bits:
+    def __init__(self): self.v = 0; self.n = 0
+    def put(self, val, width):
+        assert 0 <= val < (1 << width), (val, width)
+        self.v = (self.v << width) | val; self.n += width; return self
+    def bytes(self):
+        assert self.n % 8 == 0, self.n
+        return self.v.to_bytes(self.n // 8, 'big')
+
+def tag(name, value, bits=None):
+    if bits is None: bits = len(value) * 8
+    return name.encode() + struct.pack('>I', bits) + value
+
+def af(payload, seq):
+    hdr = b'AF' + struct.pack('>IH', len(payload), seq) + bytes([0x90]) + b'T'
+    body = hdr + payload
+    return body + struct.pack('>H', crc16(body))
+
+def pcap(path, payloads):
+    with open(path, 'wb') as f:
+        f.write(struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
+        for i, p in enumerate(payloads):
+            udp = struct.pack('>HHHH', 9999, 9998, 8 + len(p), 0) + p
+            ip = struct.pack('>BBHHHBBH4s4s', 0x45, 0, 20 + len(udp), i, 0, 64, 17, 0,
+                             bytes([10, 0, 0, 1]), bytes([10, 0, 0, 2])) + udp
+            eth = b'\x00\x11\x22\x33\x44\x55' + b'\x00\x66\x77\x88\x99\xaa' + b'\x08\x00' + ip
+            ts = 1766180000 + i * 0.4
+            f.write(struct.pack('<IIII', int(ts), int((ts % 1) * 1e6), len(eth), len(eth)))
+            f.write(eth)
+
+# ---------------------------------------------------------------- DRM bits
+def fac(identity, nserv, services, rm=0, so=3, toggle=0, msc_mode=0, sdc_mode=0):
+    b = Bits()
+    b.put(0, 1).put(identity, 2).put(rm, 1).put(so, 3).put(0, 1)
+    b.put(msc_mode, 2).put(sdc_mode, 1).put(nserv, 4).put(0, 3).put(toggle, 1).put(0, 1)
+    for (sid, short, lang, is_data, desc) in services:
+        b.put(sid, 24).put(short, 2).put(0, 1).put(lang, 4).put(is_data, 1).put(desc, 5).put(0, 1).put(0, 6)
+    if rm:
+        b.put(0, 4)  # alignment
+    d = b.bytes()
+    return d + bytes([crc8(d)])
+
+def entity(etype, version, nibble, body):
+    length = len(body)
+    return bytes([(length << 1) | version, (etype << 4) | nibble]) + body
+
+def sdc(afs, entities, total=60):
+    data = bytes([afs & 0xf]) + b''.join(entities)
+    data = data + bytes(max(0, total - len(data)))
+    return data + struct.pack('>H', crc16(data))
+
+def type0(prot_a, prot_b, streams):
+    body = b''.join(((a << 12) | b).to_bytes(3, 'big') for a, b in streams)
+    return entity(0, 0, (prot_a << 2) | prot_b, body)
+
+def type1(short, label):
+    return entity(1, 0, short << 2, label.encode('utf-8'))
+
+def type5_packet(short, stream, dui, pid, domain, plen, appdata=b'\x00\x02'):
+    b0 = 0x80 | (dui << 6) | (pid << 4) | domain
+    return entity(5, 0, (short << 2) | stream, bytes([b0, plen]) + appdata)
+
+def type8(mjd, hour, minute, lto=None):
+    v = (mjd << 11) | (hour << 6) | minute      # 28 bits: nibble + 3 bytes
+    body = (v & 0xffffff).to_bytes(3, 'big')
+    if lto is not None:
+        sense, halfhours = lto
+        body += bytes([(sense << 5) | halfhours])
+    return entity(8, 0, v >> 24, body)
+
+def type9(short, stream, coding, sbr, mode, rate, text, extra=b''):
+    b1 = (coding << 6) | (sbr << 5) | (mode << 3) | rate
+    b2 = (text << 7)
+    return entity(9, 0, (short << 2) | stream, bytes([b1, b2]) + extra)
+
+def type10(robm, rm, so, depth, msc, sdcm, nserv):
+    b = Bits()
+    b.put(0, 1).put(robm, 2).put(rm, 1).put(so, 3).put(depth, 1).put(msc, 2).put(sdcm, 1).put(nserv, 4).put(0, 4).put(0, 1)
+    v = b.v  # 20 bits: nibble + 2 bytes
+    return entity(10, 1, v >> 16, (v & 0xffff).to_bytes(2, 'big'))
+
+def type11_drm(short, sid, freqs_khz):
+    body = bytes([0x00])           # same service 0, system id 0 (DRM)
+    body += sid.to_bytes(3, 'big')
+    for f in freqs_khz:
+        body += struct.pack('>H', f)
+    return entity(11, 0, short << 1, body)
+
+def type12(short, lang, cc):
+    return entity(12, 0, short << 2, lang.encode() + cc.encode())
+
+def sdci(prot_a, prot_b, streams):
+    return bytes([(prot_a << 2) | prot_b]) + b''.join(((a << 12) | b).to_bytes(3, 'big') for a, b in streams)
+
+def tist(secs, ms, utco):
+    v = (utco << 50) | (secs << 10) | ms
+    return struct.pack('>Q', v)
+
+def ptr(proto, maj=1, mnr=0):
+    return tag('*ptr', proto.encode() + struct.pack('>HH', maj, mnr))
+
+# packet mode
+def pm_packet(first, last, pid, ci, data, plen, ppi=None):
+    if ppi is None: ppi = len(data) < plen
+    hdr = (first << 7) | (last << 6) | (pid << 4) | (int(ppi) << 3) | ci
+    if ppi:
+        field = bytes([len(data)]) + data
+        field += bytes(plen - len(field))
+    else:
+        assert len(data) == plen
+        field = data
+    p = bytes([hdr]) + field
+    return p + struct.pack('>H', crc16(p))
+
+def pm_split(du, pid, plen, ci0=0):
+    """Split a data unit into packets of plen data bytes. A short last
+    chunk goes into a padded packet, whose length byte takes one byte."""
+    chunks, i = [], 0
+    while i < len(du):
+        rest = len(du) - i
+        n = plen if rest >= plen else min(rest, plen - 1)
+        chunks.append(du[i:i + n]); i += n
+    return [pm_packet(int(k == 0), int(k == len(chunks) - 1), pid, (ci0 + k) % 8, c, plen)
+            for k, c in enumerate(chunks)]
+
+def mot_directory_dg(tid=0x1234):
+    # MOT directory header (EN 301 234): CF/rfu/size30, objects16, period24, rfu1 rfu2 segsize13, extlen16, ext
+    ext = bytes([0x40 | 0x01, 0x05])          # PLI=01 (1 byte) param 1, value 5
+    dirhdr = struct.pack('>IH', 0x00000020, 1) + (300).to_bytes(3, 'big') + struct.pack('>HH', 0x0040, len(ext)) + ext
+    seghdr = struct.pack('>H', (0 << 13) | len(dirhdr))
+    sess = struct.pack('>H', 0x8000 | 0)      # last=1, segment 0
+    uaf = bytes([0x10 | 2]) + struct.pack('>H', tid)
+    dgh = bytes([0x40 | 0x20 | 0x10 | 6, 0x00])  # crc, seg, ua flags, type 6
+    dg = dgh + sess + uaf + seghdr + dirhdr
+    return dg + struct.pack('>H', crc16(dg))
+
+# ---------------------------------------------------------------- captures
+def normal():
+    pk = []
+    plen = 8
+    svc = [(0x123456, 0, 5, 0, 9)]
+    du = mot_directory_dg()
+    pm = pm_split(du, 0, plen)
+    sdc_ent = [type0(0, 1, [(0, 200), (0, 33)]),
+               type9(0, 0, 0, 1, 2, 3, 1),
+               type5_packet(1, 1, 1, 0, 0, plen),
+               type1(0, 'Rádió Ö'),
+               type8(61393, 21, 30, (0, 2)),
+               type10(1, 0, 3, 0, 0, 0, 5),
+               type11_drm(0, 0x123456, [6095, 0x8000 | 9500]),
+               type12(0, 'hun', 'hu')]
+    def frame(n, ident, with_sdc, str1):
+        t = ptr('DMDI') + tag('dlfc', struct.pack('>I', n)) + tag('fac_', fac(ident, 5, svc))
+        if with_sdc:
+            t += tag('sdc_', sdc(n % 16, sdc_ent, 90))
+        t += tag('robm', b'\x01') + tag('tist', tist(851000000 + n, 400 * n % 1000, 5))
+        t += tag('sdci', sdci(0, 1, [(0, 200), (0, 33)]))
+        t += tag('str0', bytes(range(196)) + b'TXT!')
+        if str1 is not None:
+            t += tag('str1', str1)
+        t += tag('info', 'Hello ü'.encode())
+        return t
+    # 3 packets per frame; MOT DU spread across frames
+    fill = pm_packet(1, 1, 2, 0, b'', plen, ppi=True)  # empty packet, pid 2
+    per = [pm[i:i + 3] for i in range(0, len(pm), 3)]
+    for i, grp in enumerate(per):
+        while len(grp) < 3: grp = grp + [fill]
+        pk.append(af(frame(i, [0, 1, 2][i % 3], i % 3 == 0, b''.join(grp)), i))
+    # RSCI frame
+    lat = struct.pack('>hBH', -33, 52, 32768)
+    lon = struct.pack('>hBH', -70, 40, 16384)
+    alt = struct.pack('>hB', 512, 128)
+    gps = bytes([1, 7]) + lat + lon + alt + bytes([12, 34, 56]) + struct.pack('>HBB', 2026, 12, 19) + struct.pack('>HH', 123, 270)
+    assert len(gps) == 26
+    rdbv = b''.join(struct.pack('>bB', i, f) for i, f in [(-11, 128), (20, 64), (30, 0)])
+    rpil = bytes([2, 3, 0, 0]) + bytes([2, 5]) + struct.pack('>h', -3) + struct.pack('>hhhh', -16384, 8192, 100, -100) \
+        + bytes([1, 9]) + struct.pack('>h', 2) + struct.pack('>hh', 1, -1)
+    r = ptr('RSCI') + tag('dlfc', struct.pack('>I', 99)) + tag('rgps', gps) + tag('rdbv', rdbv) \
+        + tag('rmer', struct.pack('>bB', 15, 128)) + tag('rwmf', struct.pack('>bB', -2, 64)) \
+        + tag('rbp0', struct.pack('>HH', 300, 5000)) + tag('rpil', rpil) \
+        + tag('rdel', bytes([90]) + struct.pack('>BB', 2, 128)) \
+        + tag('rafs', bytes([10]) + bytes([0b10100000, 0, 0, 0, 0])) \
+        + tag('rser', b'\xff') + tag('cser', b'\x02') + tag('cfre', struct.pack('>I', 6095000)) \
+        + tag('rfre', struct.pack('>I', 6095000)) + tag('rbw_', struct.pack('>BB', 10, 0)) \
+        + tag('rdop', struct.pack('>BB', 1, 128)) + tag('fmjd', struct.pack('>II', 61393, 774000000)) \
+        + tag('rsta', bytes([0, 0, 1, 0])) + tag('rpsd', bytes([0, 1, 40, 0xff]))
+    pk.append(af(r, 50))
+    return pk
+
+def modee():
+    svc = [(0xABCDEF, 0, 5, 0, 10), (0x111111, 1, 0, 1, 0)]
+    f = fac(0, 9, svc, rm=1, so=0, toggle=1)
+    assert len(f) == 15
+    ent = [type0(1, 1, [(0, 500)]), type9(0, 0, 3, 0, 2, 7, 0, b'\x12\x34')]
+    t = ptr('DMDI') + tag('dlfc', b'\0\0\0\7') + tag('fac_', f) + tag('sdc_', sdc(0, ent, 40)) + tag('robm', b'\x04')
+    t += tag('str0', bytes(500))
+    return [af(t, 7)]
+
+def evil_seq():
+    # packet length 1, 500 packets of 4 bytes in str3, data unit indicator set
+    ent = [type0(0, 0, [(0, 10), (0, 10), (0, 10), (0, 2000)]),
+           type5_packet(3, 3, 1, 3, 0, 1)]
+    pkts = [pm_packet(1 if i == 0 else 0, 0, 3, i % 8, b'Z', 1, ppi=False) for i in range(500)]
+    t = ptr('DMDI') + tag('fac_', fac(0, 15, [(1, 3, 0, 1, 0)])) + tag('sdc_', sdc(0, ent, 30))
+    t += tag('str3', b''.join(pkts))
+    return [af(t, 1), af(t, 2)]
+
+def evil_reasm():
+    plen = 200
+    ent = [type0(0, 0, [(0, 10), (0, 3 * 203)]), type5_packet(1, 1, 1, 0, 0, plen)]
+    p0 = pm_packet(1, 0, 0, 0, b'A', plen, ppi=True)
+    p1 = pm_packet(0, 0, 0, 1, b'B' * 200, plen, ppi=False)
+    p2 = pm_packet(0, 1, 0, 2, b'C' * 10, plen, ppi=True)
+    t = ptr('DMDI') + tag('fac_', fac(0, 15, [(1, 1, 0, 1, 0)])) + tag('sdc_', sdc(0, ent, 30))
+    t += tag('str1', p0 + p1 + p2)
+    return [af(t, 1)]
+
+def evil_ci():
+    # CI gap inside a data unit: packet with ci=1 missing
+    plen = 10
+    ent = [type0(0, 0, [(0, 39)]), type5_packet(0, 0, 1, 0, 0, plen)]
+    p0 = pm_packet(1, 0, 0, 0, b'a' * 10, plen)
+    p2 = pm_packet(0, 0, 0, 2, b'c' * 10, plen)
+    p3 = pm_packet(0, 1, 0, 3, b'd' * 5, plen)
+    t = ptr('DMDI') + tag('fac_', fac(0, 15, [(1, 0, 0, 1, 0)])) + tag('sdc_', sdc(0, ent, 30))
+    t += tag('str0', p0 + p2 + p3)
+    return [af(t, 1)]
+
+if __name__ == '__main__':
+    out = sys.argv[1]
+    os.makedirs(out, exist_ok=True)
+    for name, fn in [('normal', normal), ('modee', modee), ('evil_seq', evil_seq),
+                     ('evil_reasm', evil_reasm), ('evil_ci', evil_ci)]:
+        pcap(os.path.join(out, name + '.pcap'), fn())

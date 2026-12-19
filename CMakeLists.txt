@@ -11,7 +11,7 @@
 
 cmake_minimum_required(VERSION 3.16)
 
-project(wireshark-plugins VERSION 1.0.0
+project(wireshark-plugins VERSION 1.1.0
 	DESCRIPTION "DRM (MDI/FAC/SDC/MSC/RSCI/packet mode) and MOT dissectors for Wireshark"
 	LANGUAGES C)
 
@@ -46,7 +46,7 @@ include(CheckTypeSize)
 check_type_size("ssize_t" SSIZE_T)
 
 set(CMAKE_C_VISIBILITY_PRESET hidden)
-if(CMAKE_COMPILER_IS_GNUCC)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
 	set(CMAKE_C_FLAGS "-Wall -Wextra ${CMAKE_C_FLAGS}")
 endif()
 

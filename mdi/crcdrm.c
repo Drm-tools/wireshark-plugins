@@ -1,26 +1,17 @@
-/* drmcrc.c
- * another CRC 16
+/* crcdrm.c
+ * Bit-by-bit CRC used by the DRM FAC, SDC and packet mode, and by MOT
+ * data groups (ETSI ES 201 980 annex D).
  * Copyright 2006, British Broadcasting Corporation
- *
- * $Id$
  *
  * Wireshark - Network traffic analyzer
  * By Gerald Combs <gerald@wireshark.org>
  * Copyright 1998 Gerald Combs
  *
- * This program is free software; you can redistribute it and/or
- * modify it under the terms of the GNU General Public License
- * as published by the Free Software Foundation; either version 2
- * of the License, or (at your option) any later version.
+ * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
+ * Starts from all ones and inverts the result. Run over a block followed
+ * by its transmitted CRC, it returns a constant: 0x3b for the 8-bit FAC
+ * CRC (generator 0x11d) and 0xe2f0 for the 16-bit CRC (0x11021).
  */
 
 #include "crcdrm.h"
