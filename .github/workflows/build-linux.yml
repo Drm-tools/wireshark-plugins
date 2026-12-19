@@ -1,0 +1,71 @@
+name: Build Linux plugins
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.distro.name }} (${{ matrix.arch }})
+    # Ubuntu 24.04 itself only packages Wireshark 4.2, which these plugins
+    # do not support, so the build runs in Debian containers that package
+    # Wireshark 4.4 (trixie) and the newest release (testing).
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    container: ${{ matrix.distro.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+        distro:
+          - name: debian-trixie
+            image: debian:trixie
+          - name: debian-testing
+            image: debian:testing
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install --no-install-recommends -y \
+            build-essential \
+            ca-certificates \
+            cmake \
+            git \
+            libglib2.0-dev \
+            libwireshark-dev \
+            ninja-build \
+            pkg-config \
+            python3 \
+            tshark
+          echo "Wireshark $(pkg-config --modversion wireshark)"
+
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build MDI and MOT dissectors
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build --parallel
+
+      - name: Install into the Wireshark plugin directory
+        run: |
+          cmake --install build
+          tshark -G plugins | grep -E '^(drm-di|mot)\.so'
+
+      - name: Run regression captures
+        run: tests/check.sh
+
+      - name: Upload plugin libraries
+        uses: actions/upload-artifact@v4
+        with:
+          # artifact names must be unique across the matrix
+          name: wireshark-dissector-plugins-linux-${{ matrix.distro.name }}-${{ matrix.arch }}
+          path: |
+            build/drm-di.so
+            build/mot.so
+          if-no-files-found: error

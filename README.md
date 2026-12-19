@@ -42,8 +42,11 @@ argument, giving the stream number and what the SDC said about it.
   Wireshark version: binary compatibility is not guaranteed across
   releases and Wireshark refuses to load plugins built for a different
   version. CMake stops with an error if it finds an older Wireshark.
-- Wireshark **development headers** (`WiresharkConfig.cmake` and the include
-  tree). Distribution packages often split these into a `-dev`/`-devel`
+- Wireshark **development headers**: the include tree and either
+  `WiresharkConfig.cmake` or `wireshark.pc`. Debian and Ubuntu's
+  `libwireshark-dev` ship only `wireshark.pc`, which CMake falls back to.
+  Debian 13 (trixie) packages Wireshark 4.4; Ubuntu 24.04 packages 4.2,
+  which is too old. Distribution packages often split these into a `-dev`/`-devel`
   package; if you build Wireshark yourself, install them with:
 
   ```sh
@@ -111,6 +114,11 @@ directory of your Wireshark installation (or use `cmake --install`).
    available.
 
 ## Tests
+
+`.github/workflows/build-linux.yml` builds both plugins on x64 and arm64 in
+Debian trixie (Wireshark 4.4) and Debian testing (newest packaged
+Wireshark) containers, installs them, runs `tests/check.sh` against the
+packaged tshark, and uploads `drm-di.so` and `mot.so` as artifacts.
 
 `tests/gen_captures.py` writes a set of synthetic DRM captures (MDI with
 FAC, SDC, audio and a packet mode stream carrying MOT, an RSCI frame, a

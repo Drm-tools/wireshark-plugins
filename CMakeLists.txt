@@ -15,7 +15,28 @@ project(wireshark-plugins VERSION 1.1.0
 	DESCRIPTION "DRM (MDI/FAC/SDC/MSC/RSCI/packet mode) and MOT dissectors for Wireshark"
 	LANGUAGES C)
 
-find_package(Wireshark CONFIG REQUIRED)
+find_package(PkgConfig REQUIRED)
+
+# Prefer Wireshark's own CMake package. Debian and Ubuntu's libwireshark-dev
+# only ship wireshark.pc, so fall back to pkg-config and recreate what the
+# rest of this file uses from WiresharkConfig.cmake.
+find_package(Wireshark CONFIG QUIET)
+if(NOT Wireshark_FOUND)
+	pkg_check_modules(WIRESHARK REQUIRED IMPORTED_TARGET wireshark)
+	pkg_get_variable(WIRESHARK_PLUGINDIR wireshark plugindir)
+	if(NOT WIRESHARK_PLUGINDIR)
+		message(FATAL_ERROR "wireshark.pc does not define plugindir")
+	endif()
+	add_library(epan INTERFACE IMPORTED)
+	target_link_libraries(epan INTERFACE PkgConfig::WIRESHARK)
+	set(Wireshark_VERSION "${WIRESHARK_VERSION}")
+	set(Wireshark_INSTALL_PREFIX "${WIRESHARK_PREFIX}")
+	set(Wireshark_PLUGINS_ENABLED TRUE)
+	# absolute: install() and copy_plugin both accept that
+	set(Wireshark_PLUGIN_LIBDIR "${WIRESHARK_PLUGINDIR}")
+	set(Wireshark_PLUGIN_INSTALL_DIR "${WIRESHARK_PLUGINDIR}")
+	message(STATUS "Using Wireshark ${Wireshark_VERSION} from pkg-config, plugins go to ${WIRESHARK_PLUGINDIR}")
+endif()
 
 # The sources use the Wireshark 4.4 plugin API (see mdi/drm-compat.h for the
 # shims covering later renames). Older releases cannot load them.
@@ -28,7 +49,6 @@ endif()
 # so query GLib via pkg-config and apply its compile options (include
 # directories plus any other cflags such as -pthread or -D defines) and
 # libraries to both plugins below.
-find_package(PkgConfig REQUIRED)
 pkg_check_modules(GLIB2 REQUIRED glib-2.0)
 
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
