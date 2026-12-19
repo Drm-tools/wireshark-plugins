@@ -1,42 +1,24 @@
-/* packet-drm-mdi-sdc.c
+/* packet-drm-sdc.c
  * Routines for Digital Radio Mondiale Multiplex Distribution Interface Protocol
  * Service Data Channel (SDC) Elements
  * Copyright 2007, British Broadcasting Corporation
- *
- * $Id$
  *
  * Wireshark - Network traffic analyzer
  * By Gerald Combs <gerald@wireshark.org>
  * Copyright 1998 Gerald Combs
  *
- * This program is free software; you can redistribute it and/or
- * modify it under the terms of the GNU General Public License
- * as published by the Free Software Foundation; either version 2
- * of the License, or (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
+ * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-#ifdef HAVE_CONFIG_H
-# include "config.h"
-#endif
-
-#include <gmodule.h>
 #include <epan/packet.h>
-#include <epan/prefs.h>
+#include <epan/proto_data.h>
 #include <string.h>
-#include <epan/crcdrm.h>
+#include "packet-drm-di.h"
 #include "drm-data.h"
+#include "crcdrm.h"
 
 /* forward reference */
-static void dissect_sdc (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree);
+static int dissect_sdc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data);
 
 static dissector_table_t sdc_dissector_table;
 
@@ -148,7 +130,7 @@ static const value_string app_domain_vals[] = {
 	{ 0,	NULL }
 };
 
-void MjdToDate (guint32 Mjd, guint32 *Year, guint32 *Month, guint32 *Day)
+void MjdToDate(guint32 Mjd, guint32 *Year, guint32 *Month, guint32 *Day)
 {
     guint32 J, C, Y, M;
 
@@ -165,7 +147,7 @@ void MjdToDate (guint32 Mjd, guint32 *Year, guint32 *Month, guint32 *Day)
 }
 
 void
-proto_register_drm_sdc (int proto)
+proto_register_drm_sdc(int proto)
 {
   static hf_register_info hf[] = {
     {&hf_sdc_afs_index,
@@ -195,7 +177,7 @@ proto_register_drm_sdc (int proto)
      },
     {&hf_sdc_crc_ok,
      {"CRC OK", "drm-sdc.crc_ok",
-      FT_BOOLEAN, BASE_NONE, NULL, 0,
+      FT_BOOLEAN, 16, NULL, 0,
       "CRC OK", HFILL}
      },
     {&hf_sdc_short_id,
@@ -215,7 +197,7 @@ proto_register_drm_sdc (int proto)
      },
     {&hf_sdc_sbr_flag,
      {"SBR", "drm-sdc.sbr_flag",
-      FT_BOOLEAN, BASE_NONE, NULL, 0x20,
+      FT_BOOLEAN, 8, NULL, 0x20,
       "SBR", HFILL}
      },
     {&hf_sdc_audio_mode,
@@ -230,12 +212,12 @@ proto_register_drm_sdc (int proto)
      },
     {&hf_sdc_text_flag,
      {"Text Messages", "drm-sdc.text_flag",
-      FT_BOOLEAN, BASE_NONE, NULL, 0x80,
+      FT_BOOLEAN, 8, NULL, 0x80,
       "Text Messages", HFILL}
      },
     {&hf_sdc_enhancement_flag,
      {"enhancement flag", "drm-sdc.enhancement_flag",
-      FT_BOOLEAN, BASE_NONE, NULL, 0x40,
+      FT_BOOLEAN, 8, NULL, 0x40,
       "enhancement flag", HFILL}
      },
     {&hf_sdc_coder_field,
@@ -270,17 +252,17 @@ proto_register_drm_sdc (int proto)
      },
     {&hf_sdc_packet_flag,
      {"Packet mode indicator", "drm-sdc.packet_flag",
-      FT_BOOLEAN, BASE_NONE, NULL, 0x80,
+      FT_BOOLEAN, 8, NULL, 0x80,
       "Packet mode indicator", HFILL}
      },
     {&hf_sdc_app_data,
      {"application data", "drm-sdc.app_data",
-      FT_BYTES, BASE_HEX, NULL, 0,
+      FT_BYTES, BASE_NONE, NULL, 0,
       "application data", HFILL}
      },
     {&hf_sdc_data_unit_indicator,
      {"Data unit indicator", "drm-sdc.data_unit_indicator",
-      FT_BOOLEAN, BASE_NONE, NULL, 0x40,
+      FT_BOOLEAN, 8, NULL, 0x40,
       "Data unit indicator", HFILL}
      },
     {&hf_sdc_packet_id,
@@ -290,7 +272,7 @@ proto_register_drm_sdc (int proto)
      },
     {&hf_sdc_data_enhancement_flag,
      {"enhancement flag", "drm-sdc.data_enhancement_flag",
-      FT_BOOLEAN, BASE_NONE, NULL, 0x08,
+      FT_BOOLEAN, 8, NULL, 0x08,
       "enhancement flag", HFILL}
      },
     {&hf_sdc_application_domain,
@@ -305,7 +287,7 @@ proto_register_drm_sdc (int proto)
      },
     {&hf_sdc_ca_data,
      {"CA data", "drm-sdc.ca_data",
-      FT_BYTES, BASE_HEX, NULL, 0,
+      FT_BYTES, BASE_NONE, NULL, 0,
       "CA data", HFILL}
      },
     {&hf_sdc_ca_id,
@@ -345,12 +327,12 @@ proto_register_drm_sdc (int proto)
      },
     {&hf_sdc_ann_sup,
      {"Possible announcements", "drm-sdc.ann_sup",
-      FT_UINT16, BASE_HEX, NULL, 0xffc00,
+      FT_UINT24, BASE_HEX, NULL, 0xffc00,
       "Announcement support flags", HFILL}
      },
     {&hf_sdc_ann_sw,
      {"Active announcements", "drm-sdc.ann_sw",
-      FT_UINT16, BASE_HEX, NULL, 0x3ff,
+      FT_UINT24, BASE_HEX, NULL, 0x3ff,
       "Announcement switching flags", HFILL}
      },
     {&hf_sdc_mjd,
@@ -370,8 +352,7 @@ proto_register_drm_sdc (int proto)
      }
   };
 
-
-/* Setup protocol subtree array */
+  /* Setup protocol subtree array */
   static gint *ett[] = {
     &ett_sdc,
     &ett_sdci,
@@ -388,399 +369,360 @@ proto_register_drm_sdc (int proto)
 
   proto_drm_sdc = proto;
 
-  proto_register_field_array (proto_drm_sdc, hf, array_length (hf));
-  proto_register_subtree_array (ett, array_length (ett));
+  proto_register_field_array(proto_drm_sdc, hf, array_length(hf));
+  proto_register_subtree_array(ett, array_length(ett));
   /* subdissector code */
   sdc_dissector_table = register_dissector_table("drm-sdc.type",
-	    "SDC Element Type", FT_UINT8, BASE_DEC);
+      "SDC Element Type", proto_drm_sdc, FT_UINT8, BASE_DEC);
 }
 
-static void
-dissect_sdc (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
+static int
+dissect_sdc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
-  proto_tree *sdc_tree = NULL;
-  tvbuff_t *next_tvb = NULL;
-  proto_item *ti = NULL;
+  proto_tree *sdc_tree;
+  tvbuff_t *next_tvb;
+  proto_item *ti;
   guint offset = 0;
-  guint len = tvb_length(tvb);
+  guint len = tvb_captured_length(tvb);
   const guint8 *crc_buf;
   unsigned long c;
-  gint crcp = len-2;
-  drm_data_t *data = (drm_data_t*)pinfo->private_data;
+  gint crcp = len - 2;
+  drm_data_t *drm_data = get_drm_data(pinfo);
 
-  if(len==0) /* in the RSCI, sdc_ can be empty when rx not synced */
-  {
-    if (tree) {			/* we are being asked for details */
-      proto_tree_add_text(tree, tvb, 0, 0, "DRM Service Data Channel (SDC) (not synced)");
-	}
-    return;
+  if (len == 0) { /* in the RSCI, sdc_ can be empty when rx not synced */
+    proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, 0,
+        "DRM Service Data Channel (SDC) (not synced)");
+    return 0;
   }
 
-  if (check_col (pinfo->cinfo, COL_INFO))
-    col_add_str (pinfo->cinfo, COL_INFO, "SDC");
+  col_add_str(pinfo->cinfo, COL_INFO, "SDC");
 
-  crc_buf = tvb_get_ptr(tvb, 0, len);
-  c = crc_drm(crc_buf, len, 16, 0x11021, 1);
+  crc_buf = tvb_memdup(pinfo->pool, tvb, 0, len);
+  c = crc_drm((const char *)crc_buf, len, 16, 0x11021, 1);
 
-  if(tree) {
-    ti = proto_tree_add_text(tree, tvb, 0, -1, "DRM Service Data Channel (SDC)");
-    sdc_tree = proto_item_add_subtree (ti, ett_sdc);
-    proto_tree_add_item (sdc_tree, hf_sdc_afs_index, tvb, offset, 1, FALSE);
-  }
+  ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, -1,
+      "DRM Service Data Channel (SDC)");
+  sdc_tree = proto_item_add_subtree(ti, ett_sdc);
+  proto_tree_add_item(sdc_tree, hf_sdc_afs_index, tvb, offset, 1, ENC_BIG_ENDIAN);
   offset += 1;
-  while(offset<crcp) {
-    gboolean dissected;
-    guint bytes = tvb_get_guint8(tvb, offset);
+  while (offset < (guint)crcp) {
+    guint bytes = tvb_get_uint8(tvb, offset);
     offset++;
-    guint8 type = tvb_get_guint8(tvb, offset) >> 4;
-    if(tree) {
-      proto_item *ci;
-      ci = proto_tree_add_item (sdc_tree, hf_sdc_type, tvb, offset, 1, FALSE);
-      PROTO_ITEM_SET_HIDDEN(ci);
-    }
-    data->sdc_bytes = bytes;
-    bytes = bytes/2;
-    if(bytes == 0)
+    guint8 type = tvb_get_uint8(tvb, offset) >> 4;
+    proto_item *ci = proto_tree_add_item(sdc_tree, hf_sdc_type, tvb, offset, 1, ENC_BIG_ENDIAN);
+    proto_item_set_hidden(ci);
+    if (drm_data != NULL)
+      drm_data->sdc_bytes = bytes;
+    bytes = bytes / 2;
+    if (bytes == 0)
       break;
     bytes += 1; /* SDC length is weird because data field is n bytes + 4 bits */
-    next_tvb = tvb_new_subset (tvb, offset, bytes, bytes);
-    dissected = dissector_try_port(sdc_dissector_table, type, next_tvb, pinfo, sdc_tree);
-    if(dissected == FALSE) {
-      if(tree) {
-        proto_tree_add_text (sdc_tree, tvb, offset, bytes, "Type %d", type);
-      }
+    next_tvb = tvb_new_subset_length(tvb, offset, bytes);
+    if (!dissector_try_uint(sdc_dissector_table, type, next_tvb, pinfo, sdc_tree)) {
+      proto_tree_add_protocol_format(sdc_tree, proto_drm_sdc, tvb, offset, bytes,
+          "Type %d", type);
     }
     offset += bytes;
-    /*g_free(next_tvb);*/
   }
-  if(tree) {
-    proto_item *ci;
-    ci = proto_tree_add_item (sdc_tree, hf_sdc_crc, tvb, crcp, 2, FALSE);
-   	proto_item_append_text(ci, " (%s)", (c==0xe2f0)?"Ok":"bad");
-    ci = proto_tree_add_boolean(sdc_tree, hf_sdc_crc_ok, tvb, crcp, 2, c==0xe2f0);
-    PROTO_ITEM_SET_HIDDEN(ci);
-  }
+  ci = proto_tree_add_item(sdc_tree, hf_sdc_crc, tvb, crcp, 2, ENC_BIG_ENDIAN);
+  proto_item_append_text(ci, " (%s)", (c == 0xe2f0) ? "Ok" : "bad");
+  ci = proto_tree_add_boolean(sdc_tree, hf_sdc_crc_ok, tvb, crcp, 2, c == 0xe2f0);
+  proto_item_set_hidden(ci);
+
+  return tvb_captured_length(tvb);
 }
 
 /*
-• protection level for part A 2 bits.
-• protection level for part B 2 bits.
-• stream description for stream 0 24 bits.
+- protection level for part A 2 bits.
+- protection level for part B 2 bits.
+- stream description for stream 0 24 bits.
 and optionally, dependent upon the number of streams in the multiplex:
-• stream description for stream 1 24 bits.
-• stream description for stream 2 24 bits.
-• stream description for stream 3 24 bits.
+- stream description for stream 1 24 bits.
+- stream description for stream 2 24 bits.
+- stream description for stream 3 24 bits.
 The stream description for stream 0 depends on whether the MSC mode field of the FAC indicates that the hierarchical
 frame is present or not.
 If the hierarchical frame is not present then the stream description is as follows:
-• data length for part A 12 bits.
-• data length for part B 12 bits.
+- data length for part A 12 bits.
+- data length for part B 12 bits.
 If the hierarchical frame is present then the stream description is as follows:
-• protection level for hierarchical 2 bits.
-• rfu 10 bits.
-• data length for hierarchical 12 bits.
+- protection level for hierarchical 2 bits.
+- rfu 10 bits.
+- data length for hierarchical 12 bits.
 The stream descriptions for streams 1, 2 and 3, when present, are as follows:
-• data length for part A 12 bits.
-• data length for part B 12 bits.
+- data length for part A 12 bits.
+- data length for part B 12 bits.
 */
 
-static void
-dissect_type0 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
+static int
+dissect_type0(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
-  proto_tree *sub_tree = NULL;
-  proto_item *ti = NULL;
+  proto_tree *sub_tree;
+  proto_item *ti;
   guint offset = 0;
-  if(tree) {
-    guint len = tvb_length(tvb);
-    guint i, streams;
-    drm_data_t *data = (drm_data_t*)pinfo->private_data;
-    guint8 version = 0;
-	if(len==0)
-	  return;
-    if(data) {
-      version = data->sdc_bytes & 1;
-    }
-    streams = (len-1)/3;
-    ti = proto_tree_add_text (tree, tvb, 0, tvb_length(tvb),
-          "Type 0: multiplex description for %s configuration with %d streams",
-          version?"the next":"this", streams
-          );
-    sub_tree = proto_item_add_subtree (ti, ett_type0);
-    proto_tree_add_item (sub_tree, hf_sdc_prot_a, tvb, offset, 1, FALSE);
-    proto_tree_add_item (sub_tree, hf_sdc_prot_b, tvb, offset, 1, FALSE);
-    offset += 1;
-    for(i=0; i<streams; i++) {
-      guint32 len = tvb_get_ntoh24(tvb, offset);
-      proto_tree_add_uint_format (sub_tree, hf_sdc_data_len_a, tvb, offset, 3,
-         len>>12, "part a length for stream %d: %d", i, len>>12);
-      proto_tree_add_uint_format (sub_tree, hf_sdc_data_len_b, tvb, offset, 3,
-         len&0xfff, "part b length for stream %d: %d", i, len&0xfff);
-      offset += 3;
-    }
+  guint len = tvb_captured_length(tvb);
+  guint i, streams;
+  drm_data_t *drm_data = get_drm_data(pinfo);
+  guint8 version = 0;
+
+  if (len == 0)
+    return 0;
+  if (drm_data != NULL)
+    version = drm_data->sdc_bytes & 1;
+  streams = (len - 1) / 3;
+  ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, len,
+      "Type 0: multiplex description for %s configuration with %d streams",
+      version ? "the next" : "this", streams);
+  sub_tree = proto_item_add_subtree(ti, ett_type0);
+  proto_tree_add_item(sub_tree, hf_sdc_prot_a, tvb, offset, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_prot_b, tvb, offset, 1, ENC_BIG_ENDIAN);
+  offset += 1;
+  for (i = 0; i < streams; i++) {
+    guint32 n = tvb_get_ntoh24(tvb, offset);
+    proto_tree_add_uint_format(sub_tree, hf_sdc_data_len_a, tvb, offset, 3,
+        n >> 12, "part a length for stream %d: %d", i, n >> 12);
+    proto_tree_add_uint_format(sub_tree, hf_sdc_data_len_b, tvb, offset, 3,
+        n & 0xfff, "part b length for stream %d: %d", i, n & 0xfff);
+    offset += 3;
   }
+  return tvb_captured_length(tvb);
 }
 
-static void
-dissect_type1 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
+static int
+dissect_type1(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
-  if(tree) {
-    guint8 id = tvb_get_guint8(tvb, 0) & 0x0f;
-    char *label = (char*)tvb_get_string(tvb, 1, tvb_length(tvb)-1);
-    proto_tree_add_string_format(tree, hf_sdc_label, tvb, 1, -1, label,
-    "Type 1: label for service %d: %s", id>>2, label);
-    g_free(label);
-  }
+  guint8 id = tvb_get_uint8(tvb, 0) & 0x0f;
+  char *label = (char *)tvb_get_string_enc(pinfo->pool, tvb, 1, tvb_captured_length(tvb) - 1, ENC_ASCII);
+  proto_tree_add_string_format(tree, hf_sdc_label, tvb, 1, -1, label,
+      "Type 1: label for service %d: %s", id >> 2, label);
+  return tvb_captured_length(tvb);
 }
 
-static void
-dissect_type2 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
+static int
+dissect_type2(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
-  proto_tree *sub_tree = NULL;
-  proto_item *ti = NULL;
-  if(tree) {
-    drm_data_t *data = (drm_data_t*)pinfo->private_data;
-    guint8 version = 0;
-    if(data) {
-      version = data->sdc_bytes & 1;
-    }
-    ti = proto_tree_add_text (tree, tvb, 0, tvb_length(tvb),
-          "Type 2: conditional access data for %s configuration",
-          version?"the next":"this"
-          );
-    sub_tree = proto_item_add_subtree (ti, ett_type0);
-    proto_tree_add_item (sub_tree, hf_sdc_ca_id, tvb, 0, 1, FALSE);
-    proto_tree_add_item (sub_tree, hf_sdc_ca_data, tvb, 1, -1, FALSE);
-  }
+  proto_tree *sub_tree;
+  proto_item *ti;
+  drm_data_t *drm_data = get_drm_data(pinfo);
+  guint8 version = 0;
+
+  if (drm_data != NULL)
+    version = drm_data->sdc_bytes & 1;
+  ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, tvb_captured_length(tvb),
+      "Type 2: conditional access data for %s configuration",
+      version ? "the next" : "this");
+  sub_tree = proto_item_add_subtree(ti, ett_type2);
+  proto_tree_add_item(sub_tree, hf_sdc_ca_id, tvb, 0, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_ca_data, tvb, 1, -1, ENC_NA);
+  return tvb_captured_length(tvb);
 }
 
 /*
 Synchronous Multiplex flag 1 bit.
-• Layer flag 1 bit.
-• Service Restriction flag 1 bit.
-• Region/Schedule flag 1 bit.
-• Service Restriction field 0 or 8 bits.
-• Region/Schedule field 0 or 8 bits.
-• n frequencies n × 16 bits.
+- Layer flag 1 bit.
+- Service Restriction flag 1 bit.
+- Region/Schedule flag 1 bit.
+- Service Restriction field 0 or 8 bits.
+- Region/Schedule field 0 or 8 bits.
+- n frequencies n x 16 bits.
 */
 
-static void
-dissect_type3 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
+static int
+dissect_type3(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
-  proto_tree *sub_tree = NULL;
-  proto_item *ti = NULL;
+  proto_tree *sub_tree;
+  proto_item *ti;
   guint offset = 0;
-  if(tree) {
-    drm_data_t *data = (drm_data_t*)pinfo->private_data;
-    guint8 version = 0;
-    if(data) {
-      version = data->sdc_bytes & 1;
-    }
-    guint8 id = tvb_get_guint8(tvb, offset) & 0x0f;
+  guint8 id = tvb_get_uint8(tvb, offset) & 0x0f;
+
+  offset++;
+  ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, -1,
+      "Type 3: %s MFN with %s layer carrying %s services",
+      (id & 0x8) ? "synchronous" : "async",
+      (id & 0x4) ? "enhancement" : "base",
+      (id & 0x2) ? "some" : "all");
+  sub_tree = proto_item_add_subtree(ti, ett_type3);
+  if (id & 0x2) {
+    guint8 s = tvb_get_uint8(tvb, offset);
+    if (s & 0x10)
+      proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, 1, "service 0 carried");
+    if (s & 0x20)
+      proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, 1, "service 1 carried");
+    if (s & 0x40)
+      proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, 1, "service 2 carried");
+    if (s & 0x80)
+      proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, 1, "service 3 carried");
     offset++;
-    ti = proto_tree_add_text (tree, tvb, 0, -1,
-          "Type 3: %s MFN with %s layer carrying %s services",
-          (id&0x8)?"synchronous":"async",
-          (id&0x4)?"enhancement":"base",
-          (id&0x2)?"some":"all"
-          );
-    sub_tree = proto_item_add_subtree (ti, ett_type3);
-    if(id&0x2) {
-      guint8 s = tvb_get_guint8(tvb, offset);
-	  if(s&0x10)
-	    proto_tree_add_text (sub_tree, tvb, offset, 1, "service 0 carried");
-	  if(s&0x20)
-	    proto_tree_add_text (sub_tree, tvb, offset, 1, "service 1 carried");
-	  if(s&0x40)
-	    proto_tree_add_text (sub_tree, tvb, offset, 1, "service 2 carried");
-	  if(s&0x80)
-	    proto_tree_add_text (sub_tree, tvb, offset, 1, "service 3 carried");
-      offset++;
-    }
-    if(id&0x1) {
-      guint8 s = tvb_get_guint8(tvb, offset);
-      proto_tree_add_text (sub_tree, tvb, offset, 1, "using region id %d and schedule id %d",
-        s >> 4, s & 0xf
-       );
-      offset++;
-    }
-    while(offset<tvb_length(tvb)) {
-      proto_tree_add_text (sub_tree, tvb, offset, 2, "%d kHz", tvb_get_ntohs(tvb, offset));
-      offset += 2;
-    }
   }
+  if (id & 0x1) {
+    guint8 s = tvb_get_uint8(tvb, offset);
+    proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, 1,
+        "using region id %d and schedule id %d", s >> 4, s & 0xf);
+    offset++;
+  }
+  while (offset < tvb_captured_length(tvb)) {
+    proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, 2,
+        "%d kHz", tvb_get_ntohs(tvb, offset));
+    offset += 2;
+  }
+  return tvb_captured_length(tvb);
 }
 
 /*
-• Schedule Id 4 bits
-• Day Code 7 bits
-• Start Time 11 bits
-• Duration 14 bits
+- Schedule Id 4 bits
+- Day Code 7 bits
+- Start Time 11 bits
+- Duration 14 bits
 */
 
-static void
-dissect_type4 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
+static int
+dissect_type4(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
-  if(tree) {
-    drm_data_t *data = (drm_data_t*)pinfo->private_data;
-    guint8 version = 0;
-    if(data) {
-      version = data->sdc_bytes & 1;
-    }
-    guint8 id = tvb_get_guint8(tvb, 0) & 0x0f;
-    guint8 d = tvb_get_guint8(tvb, 1) >> 1;
-    guint32 n = tvb_get_ntohl(tvb, 1);
-    guint16 start = (n >> 14) & 0x7ff;
-    guint16 duration = n & 0x3fff;
-    gint i;
-    char days[8];
-    g_snprintf(days, sizeof(days), "MTWTFSS");
-    for(i=0; i<7; i++)
-      if((d & (1<<(6-i)))==0)
-        days[i]='_';
-    proto_tree_add_text (tree, tvb, 0, -1,
-          "Type 4: schedule %d includes %3d mins from %2d:%02d UTC on days %s",
-          id, duration, start/60, start%60, days
-          );
-  }
+  guint8 id = tvb_get_uint8(tvb, 0) & 0x0f;
+  guint8 d = tvb_get_uint8(tvb, 1) >> 1;
+  guint32 n = tvb_get_ntohl(tvb, 1);
+  guint16 start = (n >> 14) & 0x7ff;
+  guint16 duration = n & 0x3fff;
+  gint i;
+  char days[8];
+
+  g_snprintf(days, sizeof(days), "MTWTFSS");
+  for (i = 0; i < 7; i++)
+    if ((d & (1 << (6 - i))) == 0)
+      days[i] = '_';
+  proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, -1,
+      "Type 4: schedule %d includes %3d mins from %2d:%02d UTC on days %s",
+      id, duration, start / 60, start % 60, days);
+  return tvb_captured_length(tvb);
 }
 
-static void
-dissect_type5 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
+static int
+dissect_type5(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
-  proto_tree *sub_tree = NULL;
-  proto_item *ti = NULL;
+  proto_tree *sub_tree;
+  proto_item *ti;
   guint offset = 0;
-  guint8 n = tvb_get_guint8(tvb, 1);
-  gboolean packet_mode = (n & 0x80)!=0;
-  drm_data_t *data = (drm_data_t*)pinfo->private_data;
+  guint8 n = tvb_get_uint8(tvb, 1);
+  gboolean packet_mode = (n & 0x80) != 0;
+  drm_data_t *drm_data = get_drm_data(pinfo);
   guint8 version = 0;
-  if(data==NULL)
-    return;
-  version = data->sdc_bytes & 1;
-  if(version==0) {
-    guint8 s = tvb_get_guint8(tvb, 0) & 0x03;
-    data->stream_data[s].valid=TRUE;
-    data->stream_data[s].audio_not_data=FALSE;
-    data->stream_data[s].packet_mode_indicator = packet_mode;
-    data->stream_data[s].enhancement_flag = (n & 0x80)!=0;
-    if(packet_mode) {
+
+  if (drm_data == NULL)
+    return 0;
+  version = drm_data->sdc_bytes & 1;
+  if (version == 0) {
+    guint8 s = tvb_get_uint8(tvb, 0) & 0x03;
+    drm_data->stream_data[s].valid = TRUE;
+    drm_data->stream_data[s].audio_not_data = FALSE;
+    drm_data->stream_data[s].packet_mode_indicator = packet_mode;
+    drm_data->stream_data[s].enhancement_flag = (n & 0x80) != 0;
+    if (packet_mode) {
       guint8 packet_id = (n & 0x30) >> 4;
-      data->stream_data[s].data_services[packet_id].data_unit_indicator = (n & 0x40) != 0;
-      data->stream_data[s].data_services[packet_id].application_domain = n & 0x07;
-      n = tvb_get_guint8(tvb, 2);
-      data->stream_data[s].packet_length = n;
-      /*data->stream_data[s].data_services[packet_id].application_data = ;*/
+      drm_data->stream_data[s].data_services[packet_id].data_unit_indicator = (n & 0x40) != 0;
+      drm_data->stream_data[s].data_services[packet_id].application_domain = n & 0x07;
+      n = tvb_get_uint8(tvb, 2);
+      drm_data->stream_data[s].packet_length = n;
     } else {
-      data->stream_data[s].data_services[0].application_domain = n & 0x07;
-      /*data->stream_data[s].data_services[0].application_data = ;*/
+      drm_data->stream_data[s].data_services[0].application_domain = n & 0x07;
     }
   }
 
-  if(tree) {
-    ti = proto_tree_add_text (tree, tvb, 0, -1,
-          "Type 5: application information for %s configuration",
-          version?"the next":"this"
-          );
-    sub_tree = proto_item_add_subtree (ti, ett_type5);
-    proto_tree_add_item (sub_tree, hf_sdc_short_id, tvb, offset, 1, FALSE);
-    proto_tree_add_item (sub_tree, hf_sdc_stream_id, tvb, offset, 1, FALSE);
-    offset++;
-    proto_tree_add_item (sub_tree, hf_sdc_packet_flag, tvb, offset, 1, FALSE);
-    if(packet_mode) {
-      proto_tree_add_item (sub_tree, hf_sdc_data_unit_indicator, tvb, offset, 1, FALSE);
-      proto_tree_add_item (sub_tree, hf_sdc_packet_id, tvb, offset, 1, FALSE);
-    }
-    proto_tree_add_item (sub_tree, hf_sdc_data_enhancement_flag, tvb, offset, 1, FALSE);
-    proto_tree_add_item (sub_tree, hf_sdc_application_domain, tvb, offset, 1, FALSE);
-    offset++;
-    if(packet_mode) {
-      proto_tree_add_item (sub_tree, hf_sdc_packet_length, tvb, offset, 1, FALSE);
-      offset++;
-    }
-		if(offset<tvb_length(tvb))
-      proto_tree_add_item (sub_tree, hf_sdc_app_data, tvb, offset, -1, FALSE);
+  ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, -1,
+      "Type 5: application information for %s configuration",
+      version ? "the next" : "this");
+  sub_tree = proto_item_add_subtree(ti, ett_type5);
+  proto_tree_add_item(sub_tree, hf_sdc_short_id, tvb, offset, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_stream_id, tvb, offset, 1, ENC_BIG_ENDIAN);
+  offset++;
+  proto_tree_add_item(sub_tree, hf_sdc_packet_flag, tvb, offset, 1, ENC_BIG_ENDIAN);
+  if (packet_mode) {
+    proto_tree_add_item(sub_tree, hf_sdc_data_unit_indicator, tvb, offset, 1, ENC_BIG_ENDIAN);
+    proto_tree_add_item(sub_tree, hf_sdc_packet_id, tvb, offset, 1, ENC_BIG_ENDIAN);
   }
+  proto_tree_add_item(sub_tree, hf_sdc_data_enhancement_flag, tvb, offset, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_application_domain, tvb, offset, 1, ENC_BIG_ENDIAN);
+  offset++;
+  if (packet_mode) {
+    proto_tree_add_item(sub_tree, hf_sdc_packet_length, tvb, offset, 1, ENC_BIG_ENDIAN);
+    offset++;
+  }
+  if (offset < tvb_captured_length(tvb))
+    proto_tree_add_item(sub_tree, hf_sdc_app_data, tvb, offset, -1, ENC_NA);
+  return tvb_captured_length(tvb);
 }
 
 /*
-• Short Id flags 4 bits.
-• Same Multiplex/Other Service flag 1 bit.
-• Short Id/Announcement Id 2 bits.
-• rfa 1 bit.
-• Announcement support flags 10 bits.
-• Announcement switching flags 10 bits.
+- Short Id flags 4 bits.
+- Same Multiplex/Other Service flag 1 bit.
+- Short Id/Announcement Id 2 bits.
+- rfa 1 bit.
+- Announcement support flags 10 bits.
+- Announcement switching flags 10 bits.
 */
 
-static void
-dissect_type6 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
+static int
+dissect_type6(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
-  proto_tree *sub_tree = NULL;
-  proto_item *ti = NULL;
-  if(tree) {
-    guint8 s = tvb_get_guint8(tvb, 0) & 0x0f;
-    guint8 n = tvb_get_guint8(tvb, 1);
-    ti = proto_tree_add_text (tree, tvb, 0, -1,
+  proto_tree *sub_tree;
+  proto_item *ti;
+  guint8 s = tvb_get_uint8(tvb, 0) & 0x0f;
+  guint8 n = tvb_get_uint8(tvb, 1);
+
+  ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, -1,
       "Type 6: Announcement definition for services %c%c%c%c",
-      (s&1)?'0':'_',
-      (s&2)?'1':'_',
-      (s&4)?'2':'_',
-      (s&8)?'3':'_'
-    );
-    sub_tree = proto_item_add_subtree (ti, ett_type6);
-    if(n&0x80)
-      proto_tree_add_text (sub_tree, tvb, 1, 1,
+      (s & 1) ? '0' : '_',
+      (s & 2) ? '1' : '_',
+      (s & 4) ? '2' : '_',
+      (s & 8) ? '3' : '_');
+  sub_tree = proto_item_add_subtree(ti, ett_type6);
+  if (n & 0x80)
+    proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, 1, 1,
         "announcments are carried as defined in Type 11 message with id %2d",
-        (n&0x60)>>5
-      );
-    else
-      proto_tree_add_text (sub_tree, tvb, 1, 1,
-        "announcments are carried in service %2d", (n&0x60)>>5
-      );
-    proto_tree_add_item (sub_tree, hf_sdc_ann_sup, tvb, 1, 3, FALSE);
-    proto_tree_add_item (sub_tree, hf_sdc_ann_sw, tvb, 1, 3, FALSE);
-  }
+        (n & 0x60) >> 5);
+  else
+    proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, 1, 1,
+        "announcments are carried in service %2d", (n & 0x60) >> 5);
+  proto_tree_add_item(sub_tree, hf_sdc_ann_sup, tvb, 1, 3, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_ann_sw, tvb, 1, 3, ENC_BIG_ENDIAN);
+  return tvb_captured_length(tvb);
 }
 
 /*
-• Region Id 4 bits.
-• Latitude 8 bits.
-• Longitude 9 bits.
-• Latitude Extent 7 bits.
-• Longitude Extent 8 bits.
-• n CIRAF Zones n × 8 bits.
+- Region Id 4 bits.
+- Latitude 8 bits.
+- Longitude 9 bits.
+- Latitude Extent 7 bits.
+- Longitude Extent 8 bits.
+- n CIRAF Zones n x 8 bits.
 */
 
-static void
-dissect_type7 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
+static int
+dissect_type7(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
-  proto_tree *sub_tree = NULL;
-  proto_item *ti = NULL;
-  guint offset = 0;
-  if(tree) {
-    drm_data_t *data = (drm_data_t*)pinfo->private_data;
-    guint8 version = 0;
-    if(data) {
-      version = data->sdc_bytes & 1;
-    }
-    guint8 id = tvb_get_guint8(tvb, 0) & 0x0f;
-    guint16 n = tvb_get_ntohs(tvb, 2) >> 7;
-    gint16 longitude;
-    if(n & 0x100){
-      guint16 x = 0x200 - 1;
-      longitude = (~x|n);
-    } else {
-      longitude = n;
-    }
-    ti = proto_tree_add_text (tree, tvb, 0, -1,"Type 7: region %2d", id);
-    sub_tree = proto_item_add_subtree (ti, ett_type7);
-    proto_tree_add_item (sub_tree, hf_sdc_region_id, tvb, 0, 1, FALSE);
-    proto_tree_add_item (sub_tree, hf_sdc_latitude, tvb, 1, 1, FALSE);
-    proto_tree_add_int (sub_tree, hf_sdc_longitude, tvb, 2, 2, longitude);
-    proto_tree_add_item (sub_tree, hf_sdc_latx, tvb, 2, 2, FALSE);
-    proto_tree_add_item (sub_tree, hf_sdc_longx, tvb, 4, 1, FALSE);
-    for(offset=5; offset<tvb_length(tvb); offset++)
-      proto_tree_add_item (sub_tree, hf_sdc_zone, tvb, offset, 1, FALSE);
+  proto_tree *sub_tree;
+  proto_item *ti;
+  guint offset;
+  guint8 id = tvb_get_uint8(tvb, 0) & 0x0f;
+  guint16 n = tvb_get_ntohs(tvb, 2) >> 7;
+  gint16 longitude;
+
+  if (n & 0x100) {
+    guint16 x = 0x200 - 1;
+    longitude = (~x | n);
+  } else {
+    longitude = n;
   }
+  ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, -1,
+      "Type 7: region %2d", id);
+  sub_tree = proto_item_add_subtree(ti, ett_type7);
+  proto_tree_add_item(sub_tree, hf_sdc_region_id, tvb, 0, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_latitude, tvb, 1, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_int(sub_tree, hf_sdc_longitude, tvb, 2, 2, longitude);
+  proto_tree_add_item(sub_tree, hf_sdc_latx, tvb, 2, 2, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_longx, tvb, 4, 1, ENC_BIG_ENDIAN);
+  for (offset = 5; offset < tvb_captured_length(tvb); offset++)
+    proto_tree_add_item(sub_tree, hf_sdc_zone, tvb, offset, 1, ENC_BIG_ENDIAN);
+  return tvb_captured_length(tvb);
 }
 
 /*
@@ -791,126 +733,121 @@ dissect_type7 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
   minutes (6 bits).
 */
 
-static void
-dissect_type8 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
+static int
+dissect_type8(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
-  if(tree) {
-    proto_item *ti = NULL;
-    guint32 dnt = tvb_get_ntohl(tvb, 0);
-    guint32 mjd = (dnt >> 11) & 0x1ffff;
-    guint8 hour = (dnt >> 6) & 0x1f;
-    guint8 min = dnt & 0x3f;
-    guint32 d,m,y;
-    MjdToDate(mjd, &y, &m, &d);
-    proto_tree_add_text (tree, tvb, 0, -1, "Type 8: Date & Time %d/%d/%d (%d) %2d:%02d",
-    d,m,y,
-    mjd, hour, min
-    );
-    ti = proto_tree_add_item (tree, hf_sdc_mjd, tvb, 0, 4, FALSE);
-    PROTO_ITEM_SET_HIDDEN(ti);
-    ti = proto_tree_add_item (tree, hf_sdc_hour, tvb, 0, 4, FALSE);
-    PROTO_ITEM_SET_HIDDEN(ti);
-    ti = proto_tree_add_item (tree, hf_sdc_minute, tvb, 0, 4, FALSE);
-    PROTO_ITEM_SET_HIDDEN(ti);
-  }
+  proto_item *ti;
+  guint32 dnt = tvb_get_ntohl(tvb, 0);
+  guint32 mjd = (dnt >> 11) & 0x1ffff;
+  guint8 hour = (dnt >> 6) & 0x1f;
+  guint8 min = dnt & 0x3f;
+  guint32 d, m, y;
+
+  MjdToDate(mjd, &y, &m, &d);
+  proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, -1,
+      "Type 8: Date & Time %d/%d/%d (%d) %2d:%02d",
+      d, m, y, mjd, hour, min);
+  ti = proto_tree_add_item(tree, hf_sdc_mjd, tvb, 0, 4, ENC_BIG_ENDIAN);
+  proto_item_set_hidden(ti);
+  ti = proto_tree_add_item(tree, hf_sdc_hour, tvb, 0, 4, ENC_BIG_ENDIAN);
+  proto_item_set_hidden(ti);
+  ti = proto_tree_add_item(tree, hf_sdc_minute, tvb, 0, 4, ENC_BIG_ENDIAN);
+  proto_item_set_hidden(ti);
+  return tvb_captured_length(tvb);
 }
 
-
 /*
- • Short Id 2 bits.
- • Stream Id 2 bits.
+ - Short Id 2 bits.
+ - Stream Id 2 bits.
 
- • audio coding 2 bits.
- • SBR flag 1 bit.
- • audio mode 2 bits.
- • audio sampling rate 3 bits.
+ - audio coding 2 bits.
+ - SBR flag 1 bit.
+ - audio mode 2 bits.
+ - audio sampling rate 3 bits.
 
- • text flag 1 bit.
- • enhancement flag 1 bit.
- • coder field 5 bits.
- • rfa 1 bit.
+ - text flag 1 bit.
+ - enhancement flag 1 bit.
+ - coder field 5 bits.
+ - rfa 1 bit.
 */
 
-static void
-dissect_type9 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
+static int
+dissect_type9(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
-  proto_tree *sub_tree = NULL;
-  proto_item *ti = NULL;
-  drm_data_t *data = (drm_data_t*)pinfo->private_data;
+  proto_tree *sub_tree;
+  proto_item *ti;
+  drm_data_t *drm_data = get_drm_data(pinfo);
   guint8 version = 0;
-  if(data==NULL)
-    return;
-  version = data->sdc_bytes & 1;
-  if(version==0) {
-    guint8 s = tvb_get_guint8(tvb, 0) & 0x03;
-    guint8 n = tvb_get_guint8(tvb, 1);
-    data->stream_data[s].valid=TRUE;
-    data->stream_data[s].audio_not_data=TRUE;
-    data->stream_data[s].audio_coding = (n & 0xc0) >> 6;
-    data->stream_data[s].sbr = (n & 0x20)!=0;
-    data->stream_data[s].audio_mode = (n & 0x18) >> 3;
-    data->stream_data[s].sampling_rate_index = (n & 0x07);
-    n = tvb_get_guint8(tvb, 2);
-    data->stream_data[s].text_active = (n & 0x80)!=0;
-    data->stream_data[s].enhancement_flag = (n & 0x40)!=0;
-    data->stream_data[s].coder_field = (n & 0x3e) >> 1;
+
+  if (drm_data == NULL)
+    return 0;
+  version = drm_data->sdc_bytes & 1;
+  if (version == 0) {
+    guint8 s = tvb_get_uint8(tvb, 0) & 0x03;
+    guint8 n = tvb_get_uint8(tvb, 1);
+    drm_data->stream_data[s].valid = TRUE;
+    drm_data->stream_data[s].audio_not_data = TRUE;
+    drm_data->stream_data[s].audio_coding = (n & 0xc0) >> 6;
+    drm_data->stream_data[s].sbr = (n & 0x20) != 0;
+    drm_data->stream_data[s].audio_mode = (n & 0x18) >> 3;
+    drm_data->stream_data[s].sampling_rate_index = (n & 0x07);
+    n = tvb_get_uint8(tvb, 2);
+    drm_data->stream_data[s].text_active = (n & 0x80) != 0;
+    drm_data->stream_data[s].enhancement_flag = (n & 0x40) != 0;
+    drm_data->stream_data[s].coder_field = (n & 0x3e) >> 1;
   }
-  if(tree) {
-    ti = proto_tree_add_text (tree, tvb, 0, tvb_length(tvb),
-          "Type 9: audio info for %s configuration",
-          version?"the next":"this"
-          );
-    sub_tree = proto_item_add_subtree (ti, ett_type9);
-    proto_tree_add_item (sub_tree, hf_sdc_short_id, tvb, 0, 1, FALSE);
-    proto_tree_add_item (sub_tree, hf_sdc_stream_id, tvb, 0, 1, FALSE);
-    proto_tree_add_item (sub_tree, hf_sdc_audio_coding, tvb, 1, 1, FALSE);
-    proto_tree_add_item (sub_tree, hf_sdc_sbr_flag, tvb, 1, 1, FALSE);
-    proto_tree_add_item (sub_tree, hf_sdc_audio_mode, tvb, 1, 1, FALSE);
-    proto_tree_add_item (sub_tree, hf_sdc_audio_sample_rate, tvb, 1, 1, FALSE);
-    proto_tree_add_item (sub_tree, hf_sdc_text_flag, tvb, 2, 1, FALSE);
-    proto_tree_add_item (sub_tree, hf_sdc_enhancement_flag, tvb, 2, 1, FALSE);
-    proto_tree_add_item (sub_tree, hf_sdc_coder_field, tvb, 2, 1, FALSE);
-  }
+  ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, tvb_captured_length(tvb),
+      "Type 9: audio info for %s configuration",
+      version ? "the next" : "this");
+  sub_tree = proto_item_add_subtree(ti, ett_type9);
+  proto_tree_add_item(sub_tree, hf_sdc_short_id, tvb, 0, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_stream_id, tvb, 0, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_audio_coding, tvb, 1, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_sbr_flag, tvb, 1, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_audio_mode, tvb, 1, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_audio_sample_rate, tvb, 1, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_text_flag, tvb, 2, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_enhancement_flag, tvb, 2, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_coder_field, tvb, 2, 1, ENC_BIG_ENDIAN);
+  return tvb_captured_length(tvb);
 }
 
-static void
-dissect_type10 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
+static int
+dissect_type10(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
-  proto_tree *sub_tree = NULL;
-  proto_item *ti = NULL;
-  if(tree) {
-    drm_data_t *data = (drm_data_t*)pinfo->private_data;
-    guint8 version = 0;
-    if(data) {
-      version = data->sdc_bytes & 1;
-    }
-    dissector_handle_t fac_handle;
-    ti = proto_tree_add_text (tree, tvb, 0, tvb_length(tvb),
-          "Type 10: FAC for %s configuration",
-          version?"the next":"this"
-          );
-    sub_tree = proto_item_add_subtree (ti, ett_type10);
-    fac_handle = find_dissector("FAC");
-    if(fac_handle)
-      call_dissector(fac_handle, tvb, pinfo, sub_tree);
-  }
+  proto_tree *sub_tree;
+  proto_item *ti;
+  drm_data_t *drm_data = get_drm_data(pinfo);
+  guint8 version = 0;
+  dissector_handle_t fac_handle;
+
+  if (drm_data != NULL)
+    version = drm_data->sdc_bytes & 1;
+  ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, tvb_captured_length(tvb),
+      "Type 10: FAC for %s configuration",
+      version ? "the next" : "this");
+  sub_tree = proto_item_add_subtree(ti, ett_type10);
+  fac_handle = find_dissector("drm-fac");
+  if (fac_handle != NULL)
+    call_dissector(fac_handle, tvb, pinfo, sub_tree);
+  return tvb_captured_length(tvb);
 }
 
 /*
-• Short Id/Announcement Id flag 1 bit.
-• Short Id/Announcement Id field 2 bits.
-• Region/Schedule flag 1 bit.
-• Same Service flag 1 bit.
-• rfa 2 bits.
-• System Id 5 bits.
-• Region/Schedule field 0 bits or 8 bits.
-• Other Service Id 0 bits or 16 bits or 24 bits or 32 bits.
-• n frequencies n × (8 or 16) bits.
+- Short Id/Announcement Id flag 1 bit.
+- Short Id/Announcement Id field 2 bits.
+- Region/Schedule flag 1 bit.
+- Same Service flag 1 bit.
+- rfa 2 bits.
+- System Id 5 bits.
+- Region/Schedule field 0 bits or 8 bits.
+- Other Service Id 0 bits or 16 bits or 24 bits or 32 bits.
+- n frequencies n x (8 or 16) bits.
 
 DRM/AM frequency:
 each 16 bit field contains the following information:
-• rfu 1 bit.
-• frequency value 15 bits.
+- rfu 1 bit.
+- frequency value 15 bits.
 rfu: this 1 bit is reserved for future use of the frequency value field and shall be set to zero until it is defined.
 frequency value: this 15 bit field is coded as an unsigned integer and gives the frequency in kHz.
 FM1 (87,5 MHz to 107,9 MHz) frequency:
@@ -919,245 +856,243 @@ code meaning
 FM2 (76,0 MHz to 90,0 MHz) frequency:
 code meaning
 0 to 140: FM frequencies 76,0 MHz to 90,0 MHz (100 kHz step)
-DAB [3] frequency:
+DAB frequency:
 code meaning
 0 to 11: DAB channels 2A to 4D (Band I)
 64 to 95: DAB channels 5A to 12D (Band III)
 96 to 101: DAB channels 13A to 13F (Band III +)
 128 to 140: DAB channels (L-Band, European grid)
 160 to 182: DAB channels (L-Band, Canadian grid)
-
 */
 
-static void
-dissect_type11 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
+static int
+dissect_type11(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
-  proto_tree *sub_tree = NULL;
-  proto_item *ti = NULL;
-  if(tree) {
-    guint8 n = tvb_get_guint8(tvb, 0) & 0x0f;
-    guint8 sid = tvb_get_guint8(tvb, 1);
-    guint flen;
-    guint idlen=0;
-	guint8 short_id = (n>>1)&0x3;
-    if(n&0x8)
-      ti = proto_tree_add_text (tree, tvb, 0, -1,
-      "Type 11: Location of announcements with id %2d", short_id
-      );
-    else
-      ti = proto_tree_add_text (tree, tvb, 0, -1,
-      "Type 11: Alternative frequencies for service %2d", short_id
-      );
-    sub_tree = proto_item_add_subtree (ti, ett_type11);
-    guint32 system_id = sid & 0x1f;
-    guint32 id = sid & 0x1f;
-    guint offset = 1;
-    const gchar* sys = match_strval(system_id, system_id_vals);
-    proto_tree_add_text (sub_tree, tvb, offset, 1,
-          "%s network carrying %s service",
-          sys,
-          (sid&0x80)?"the same":"an alternative"
-    );
+  proto_tree *sub_tree;
+  proto_item *ti;
+  guint8 n = tvb_get_uint8(tvb, 0) & 0x0f;
+  guint8 sid = tvb_get_uint8(tvb, 1);
+  guint flen = 2;
+  guint idlen = 0;
+  guint8 short_id = (n >> 1) & 0x3;
+
+  if (n & 0x8)
+    ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, -1,
+        "Type 11: Location of announcements with id %2d", short_id);
+  else
+    ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, -1,
+        "Type 11: Alternative frequencies for service %2d", short_id);
+  sub_tree = proto_item_add_subtree(ti, ett_type11);
+  guint32 system_id = sid & 0x1f;
+  guint32 id = sid & 0x1f;
+  guint offset = 1;
+  const gchar *sys = try_val_to_str(system_id, system_id_vals);
+  proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, 1,
+      "%s network carrying %s service",
+      sys ? sys : "unknown",
+      (sid & 0x80) ? "the same" : "an alternative");
+  offset += 1;
+  if (n & 1) {
+    guint8 rs = tvb_get_uint8(tvb, offset);
+    proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, 1,
+        "restricted to region %d and schedule %d", rs >> 4, rs & 0x0f);
     offset += 1;
-    if(n&1) {
-      guint8 rs = tvb_get_guint8(tvb, offset);
-      proto_tree_add_text (sub_tree, tvb, offset, 1,
-        "restricted to region %d and schedule %d",
-        rs>>4, rs&0x0f
-        );
-      offset += 1;
-    }
-    switch(system_id){
-    case 0:
-       flen=2;
-       id = tvb_get_ntoh24(tvb, offset);
-       idlen = 3;
-       break;
-    case 1:
-       flen=2;
-       id = tvb_get_ntoh24(tvb, offset);
-       idlen = 3;
-       break;
-    case 2:
-       flen=2;
-       break;
-    case 3:
-       flen=1;
-       id = tvb_get_ntoh24(tvb, offset);
-       idlen = 3;
-       break;
-    case 4:
-       flen=1;
-       id = tvb_get_ntohs(tvb, offset);
-       idlen = 2;
-       break;
-    case 5:
-       flen=1;
-       break;
-    case 6:
-       flen=1;
-       id = tvb_get_ntoh24(tvb, offset);
-       idlen = 3;
-       break;
-    case 7:
-       flen=1;
-       id = tvb_get_ntohs(tvb, offset);
-       idlen = 2;
-       break;
-    case 8:
-       flen=1;
-       break;
-    case 9:
-       flen=1;
-       id = tvb_get_ntoh24(tvb, offset);
-       idlen = 3;
-       break;
-    case 10:
-       flen=1;
-       id = tvb_get_ntohs(tvb, offset);
-       idlen = 2;
-       break;
-    case 11:
-       flen=1;
-       id = tvb_get_ntohl(tvb, offset);
-       idlen = 4;
-       break;
-    }
-    if(idlen>0) {
-      proto_tree_add_text (sub_tree, tvb, offset, idlen, "with id %*X", idlen, id);
-      offset += idlen;
-    }
-    while(offset<tvb_length(tvb)){
-      guint16 f;
-      if(flen==1)
-         f = tvb_get_guint8(tvb, offset);
-      else
-        f = tvb_get_ntohs(tvb, offset);
-      switch(system_id) {
-        case 3:
-        case 4:
-        case 5:
-          {
-            double m = 87.5+((double)f)/10.0; /* NA & Europe Grid */
-            proto_tree_add_text (sub_tree, tvb, offset, flen, "%.1f MHz", m);
-          }
-          break;
-        case 6:
-        case 7:
-        case 8:
-          {
-            double m = 76.0+((double)f)/10.0; /* Asia Grid */
-            proto_tree_add_text (sub_tree, tvb, offset, flen, "%.1f MHz", m);
-          }
-          break;
-        case 9:
-        case 10:
-        case 11:
-          if(f<=11) {
-            guint channel = (f / 4) + 2;
-            guint sub_channel = (f % 4) + 'A';
-            proto_tree_add_text (sub_tree, tvb, offset, flen,
-               "Band I channel %d%c", channel, sub_channel);
-          } else if(64<= f && f <=95) {
-            guint channel = (f / 4) - 11;
-            guint sub_channel = (f % 4) + 'A';
-            proto_tree_add_text (sub_tree, tvb, offset, flen,
-               "Band III channel %d%c", channel, sub_channel);
-          } else if(96<= f && f <=101) {
-            guint channel = (f / 6) - 3;
-            guint sub_channel = (f % 6) + 'A';
-            proto_tree_add_text (sub_tree, tvb, offset, flen,
-               "Band III+ channel %d%c", channel, sub_channel);
-          } else if(128<= f && f <=143) {
-            guint channel = f - 128;
-            double m = 1452.96+1.712*((double)channel);
-            proto_tree_add_text (sub_tree, tvb, offset, flen,
-                "European L-Band channel L%c, %.3f MHz", channel+'A', m);
-          } else if(160<= f && f <=182) {
-            guint channel = f - 159;
-            double m = 1451.072+1.744*((double)channel);
-            proto_tree_add_text (sub_tree, tvb, offset, flen,
-                "Canadian L-Band channel %d, %.3f MHz", channel, m);
-          } else {
-            proto_tree_add_text (sub_tree, tvb, offset, flen, "unknown channel %d", f);
-          }
-          break;
-        default:
-          proto_tree_add_text (sub_tree, tvb, offset, flen, "%d kHz", f);
-      }
-      offset += flen;
-    }
   }
+  switch (system_id) {
+    case 0:
+      flen = 2;
+      id = tvb_get_ntoh24(tvb, offset);
+      idlen = 3;
+      break;
+    case 1:
+      flen = 2;
+      id = tvb_get_ntoh24(tvb, offset);
+      idlen = 3;
+      break;
+    case 2:
+      flen = 2;
+      break;
+    case 3:
+      flen = 1;
+      id = tvb_get_ntoh24(tvb, offset);
+      idlen = 3;
+      break;
+    case 4:
+      flen = 1;
+      id = tvb_get_ntohs(tvb, offset);
+      idlen = 2;
+      break;
+    case 5:
+      flen = 1;
+      break;
+    case 6:
+      flen = 1;
+      id = tvb_get_ntoh24(tvb, offset);
+      idlen = 3;
+      break;
+    case 7:
+      flen = 1;
+      id = tvb_get_ntohs(tvb, offset);
+      idlen = 2;
+      break;
+    case 8:
+      flen = 1;
+      break;
+    case 9:
+      flen = 1;
+      id = tvb_get_ntoh24(tvb, offset);
+      idlen = 3;
+      break;
+    case 10:
+      flen = 1;
+      id = tvb_get_ntohs(tvb, offset);
+      idlen = 2;
+      break;
+    case 11:
+      flen = 1;
+      id = tvb_get_ntohl(tvb, offset);
+      idlen = 4;
+      break;
+    default:
+      break;
+  }
+  if (idlen > 0) {
+    proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, idlen,
+        "with id %*X", idlen, id);
+    offset += idlen;
+  }
+  while (offset < tvb_captured_length(tvb)) {
+    guint16 f;
+    if (flen == 1)
+      f = tvb_get_uint8(tvb, offset);
+    else
+      f = tvb_get_ntohs(tvb, offset);
+    switch (system_id) {
+      case 3:
+      case 4:
+      case 5:
+        {
+          double m = 87.5 + ((double)f) / 10.0; /* NA & Europe Grid */
+          proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, flen,
+              "%.1f MHz", m);
+        }
+        break;
+      case 6:
+      case 7:
+      case 8:
+        {
+          double m = 76.0 + ((double)f) / 10.0; /* Asia Grid */
+          proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, flen,
+              "%.1f MHz", m);
+        }
+        break;
+      case 9:
+      case 10:
+      case 11:
+        if (f <= 11) {
+          guint channel = (f / 4) + 2;
+          guint sub_channel = (f % 4) + 'A';
+          proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, flen,
+              "Band I channel %d%c", channel, sub_channel);
+        } else if (64 <= f && f <= 95) {
+          guint channel = (f / 4) - 11;
+          guint sub_channel = (f % 4) + 'A';
+          proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, flen,
+              "Band III channel %d%c", channel, sub_channel);
+        } else if (96 <= f && f <= 101) {
+          guint channel = (f / 6) - 3;
+          guint sub_channel = (f % 6) + 'A';
+          proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, flen,
+              "Band III+ channel %d%c", channel, sub_channel);
+        } else if (128 <= f && f <= 143) {
+          guint channel = f - 128;
+          double m = 1452.96 + 1.712 * ((double)channel);
+          proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, flen,
+              "European L-Band channel L%c, %.3f MHz", channel + 'A', m);
+        } else if (160 <= f && f <= 182) {
+          guint channel = f - 159;
+          double m = 1451.072 + 1.744 * ((double)channel);
+          proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, flen,
+              "Canadian L-Band channel %d, %.3f MHz", channel, m);
+        } else {
+          proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, flen,
+              "unknown channel %d", f);
+        }
+        break;
+      default:
+        proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, flen,
+            "%d kHz", f);
+    }
+    offset += flen;
+  }
+  return tvb_captured_length(tvb);
 }
 
 /*
-• Short Id 2 bits.
-• rfu 2 bits.
-• language code 24 bits.
-• country code 16 bits.
+- Short Id 2 bits.
+- rfu 2 bits.
+- language code 24 bits.
+- country code 16 bits.
 */
 
-static void
-dissect_type12 (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
+static int
+dissect_type12(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
-  if(tree) {
-    guint8 id = tvb_get_guint8(tvb, 0) & 0x0f;
-    guint8 *lang = tvb_get_string(tvb, 1, 3);
-    guint8 *cc = tvb_get_string(tvb, 4, 2);
-    proto_tree_add_text (tree, tvb, 0, -1, "Type 12: service %d %s, %s",
-    id>>2, lang, cc
-    );
-    g_free(lang);
-    g_free(cc);
-  }
+  guint8 id = tvb_get_uint8(tvb, 0) & 0x0f;
+  char *lang = (char *)tvb_get_string_enc(pinfo->pool, tvb, 1, 3, ENC_ASCII);
+  char *cc = (char *)tvb_get_string_enc(pinfo->pool, tvb, 4, 2, ENC_ASCII);
+
+  proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, -1,
+      "Type 12: service %d %s, %s", id >> 2, lang, cc);
+  return tvb_captured_length(tvb);
 }
 
-static void
-dissect_sdci (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree)
+static int
+dissect_sdci(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
-  guint len = tvb_length(tvb);
+  guint len = tvb_captured_length(tvb);
 
-  if(tree) {
-    if(len==0) /* in the RSCI, sdc_ can be empty when rx not synced */
-	{
-      proto_tree_add_text(tree, tvb, 0, 0, "sdci (not synced)");
-	}
-	else
-	{
-      proto_tree *sdci_tree = NULL;
-      proto_item *ti = NULL;
-      ti = proto_tree_add_text (tree, tvb, 0, -1, "sdci");
-      sdci_tree = proto_item_add_subtree (ti, ett_sdci);
-      drm_data_t *data = (drm_data_t*)pinfo->private_data;
-      pinfo->private_data = 0;
-      dissect_type0(tvb, pinfo, sdci_tree);
-      pinfo->private_data = data;
-	}
+  if (len == 0) { /* in the RSCI, sdc_ can be empty when rx not synced */
+    proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, 0, "sdci (not synced)");
+  } else {
+    proto_tree *sdci_tree;
+    proto_item *ti;
+    drm_data_t *drm_data = get_drm_data(pinfo);
+
+    ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, -1, "sdci");
+    sdci_tree = proto_item_add_subtree(ti, ett_sdci);
+    /* The SDC carried inside RSCI describes the received multiplex, not the
+     * distributed one: hide the conversation state from the type dissectors. */
+    p_remove_proto_data(wmem_file_scope(), pinfo, proto_drm_di, 0);
+    dissect_type0(tvb, pinfo, sdci_tree, NULL);
+    if (drm_data != NULL)
+      p_add_proto_data(wmem_file_scope(), pinfo, proto_drm_di, 0, drm_data);
   }
+  return tvb_captured_length(tvb);
 }
 
 void
-register_sdc_dissectors (int proto)
+register_sdc_dissectors(int proto)
 {
   proto_drm_sdc = proto;
 
-    sdc_handle = create_dissector_handle (dissect_sdc, proto_drm_sdc);
-    dissector_add_string("drm-di.tag", "sdc_", sdc_handle);
+  sdc_handle = create_dissector_handle(dissect_sdc, proto_drm_sdc);
+  dissector_add_string("drm-di.tag", "sdc_", sdc_handle);
 
-    sdci_handle = create_dissector_handle (dissect_sdci, proto_drm_sdc);
-    dissector_add_string("drm-di.tag", "sdci", sdci_handle);
+  sdci_handle = create_dissector_handle(dissect_sdci, proto_drm_sdc);
+  dissector_add_string("drm-di.tag", "sdci", sdci_handle);
 
-    dissector_add("drm-sdc.type", 0, create_dissector_handle (dissect_type0, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 1, create_dissector_handle (dissect_type1, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 2, create_dissector_handle (dissect_type2, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 3, create_dissector_handle (dissect_type3, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 4, create_dissector_handle (dissect_type4, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 5, create_dissector_handle (dissect_type5, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 6, create_dissector_handle (dissect_type6, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 7, create_dissector_handle (dissect_type7, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 8, create_dissector_handle (dissect_type8, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 9, create_dissector_handle (dissect_type9, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 10, create_dissector_handle (dissect_type10, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 11, create_dissector_handle (dissect_type11, proto_drm_sdc));
-    dissector_add("drm-sdc.type", 12, create_dissector_handle (dissect_type12, proto_drm_sdc));
+  dissector_add_uint("drm-sdc.type", 0, create_dissector_handle(dissect_type0, proto_drm_sdc));
+  dissector_add_uint("drm-sdc.type", 1, create_dissector_handle(dissect_type1, proto_drm_sdc));
+  dissector_add_uint("drm-sdc.type", 2, create_dissector_handle(dissect_type2, proto_drm_sdc));
+  dissector_add_uint("drm-sdc.type", 3, create_dissector_handle(dissect_type3, proto_drm_sdc));
+  dissector_add_uint("drm-sdc.type", 4, create_dissector_handle(dissect_type4, proto_drm_sdc));
+  dissector_add_uint("drm-sdc.type", 5, create_dissector_handle(dissect_type5, proto_drm_sdc));
+  dissector_add_uint("drm-sdc.type", 6, create_dissector_handle(dissect_type6, proto_drm_sdc));
+  dissector_add_uint("drm-sdc.type", 7, create_dissector_handle(dissect_type7, proto_drm_sdc));
+  dissector_add_uint("drm-sdc.type", 8, create_dissector_handle(dissect_type8, proto_drm_sdc));
+  dissector_add_uint("drm-sdc.type", 9, create_dissector_handle(dissect_type9, proto_drm_sdc));
+  dissector_add_uint("drm-sdc.type", 10, create_dissector_handle(dissect_type10, proto_drm_sdc));
+  dissector_add_uint("drm-sdc.type", 11, create_dissector_handle(dissect_type11, proto_drm_sdc));
+  dissector_add_uint("drm-sdc.type", 12, create_dissector_handle(dissect_type12, proto_drm_sdc));
 }

@@ -1,42 +1,38 @@
-/* packet-drm-mdi.h
- * Routines for Digital Radio Mondiale Multiplex Distribution Interface Protocol 
- * Copyright 2006, British Broadcasting Corporation 
- *
- * $Id$
+/* packet-drm-di.h
+ * Routines for Digital Radio Mondiale Multiplex Distribution Interface Protocol
+ * Copyright 2006, British Broadcasting Corporation
  *
  * Wireshark - Network traffic analyzer
  * By Gerald Combs <gerald@wireshark.org>
  * Copyright 1998 Gerald Combs
  *
- * This program is free software; you can redistribute it and/or
- * modify it under the terms of the GNU General Public License
- * as published by the Free Software Foundation; either version 2
- * of the License, or (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
+ * SPDX-License-Identifier: GPL-2.0-or-later
  */
- 
+
 #ifndef __PACKET_DRM_DI_H
 #define __PACKET_DRM_DI_H
 
 #include <epan/packet.h>
+#include "drm-data.h"
 
-void MjdToDate (guint32 Mjd, guint32 *Year, guint32 *Month, guint32 *Day);
+extern int proto_drm_di;
 
-void proto_register_drm_fac (int);
-void proto_register_drm_sdc (int);
-void proto_register_drm_msc (int);
-void proto_register_drm_rsci (int);
-void register_sdc_dissectors(int);
-void register_msc_dissectors(int);
-void register_rsci_dissectors(int);
-void dissect_fac (tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree);
+void MjdToDate(guint32 Mjd, guint32 *Year, guint32 *Month, guint32 *Day);
+
+/* Per-packet DRM multiplex state, shared between the DI sub-dissectors.
+ * Stored on the conversation by dissect_di() and attached to each packet. */
+drm_data_t *get_drm_data(packet_info *pinfo);
+
+void proto_register_drm_fac(int proto);
+void proto_register_drm_sdc(int proto);
+void proto_register_drm_msc(int proto);
+void proto_register_drm_rsci(int proto);
+void register_sdc_dissectors(int proto);
+void register_msc_dissectors(int proto);
+void register_rsci_dissectors(int proto);
+void proto_register_drm_packet_mode(void);
+void proto_reg_handoff_drm_packet_mode(void);
+
+int dissect_fac(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data);
 
 #endif

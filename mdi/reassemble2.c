@@ -26,8 +26,8 @@
 \******************************************************************************/
 
 #include "reassemble2.h"
-#include <gmodule.h>
-#include <epan/emem.h>
+#include <wsutil/wmem/wmem.h>
+
 #include <string.h>
 
 typedef const void* cvoidp;
@@ -60,7 +60,7 @@ void segment_tracker_resize(segment_tracker s, int new_size)
 	  s->max_segments = 16;
 	else
 	  s->max_segments = 2*new_size;
-    cvoidp* n = (cvoidp*)se_alloc0(s->max_segments*sizeof(void*));
+    cvoidp* n = (cvoidp*)wmem_alloc0(wmem_file_scope(), s->max_segments*sizeof(void*));
     if(s->segments>0) {
 	   int i;
 	   for(i=0; i<s->segments; i++)
@@ -125,7 +125,7 @@ struct _reassembler
 
 reassembler reassembler_new()
 {
-  reassembler r = (reassembler)se_alloc0(sizeof(struct _reassembler));
+  reassembler r = (reassembler)wmem_alloc0(wmem_file_scope(), sizeof(struct _reassembler));
   r->last_segment_num=-1;
   r->last_segment_size = -1;
   r->segment_size=-1;
@@ -137,7 +137,7 @@ reassembler reassembler_new()
 
 void reassembler_delete(reassembler r)
 {
- /* nothing to to? (using se_alloc routines) */
+ /* nothing to do: memory is owned by the wmem file scope */
 }
 
 int reassembler_ready(reassembler r)
@@ -155,7 +155,7 @@ void reassembler_add_segment(
   void *dest;
   if(r==NULL)
     return;
-  dest = se_alloc(size);
+  dest = wmem_alloc(wmem_file_scope(), size);
   memcpy(dest, data, size);
   segment_tracker_add_segment(&r->tracker, seg, dest);
   if (last) {

@@ -1,0 +1,80 @@
+# CMakeLists.txt
+#
+# Out-of-tree build for the DRM/MOT Wireshark plugins.
+# Modeled on doc/plugins.example from the Wireshark source tree.
+#
+# Requires Wireshark development headers (WiresharkConfig.cmake) to be
+# installed, e.g. via the "Development" component / install-headers target
+# of a Wireshark build, or a distribution -dev/-devel package.
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+cmake_minimum_required(VERSION 3.16)
+
+project(wireshark-plugins VERSION 1.0.0
+	DESCRIPTION "DRM (MDI/FAC/SDC/MSC/RSCI/packet mode) and MOT dissectors for Wireshark"
+	LANGUAGES C)
+
+find_package(Wireshark CONFIG REQUIRED)
+
+if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+	set(CMAKE_INSTALL_PREFIX "${Wireshark_INSTALL_PREFIX}"
+		CACHE PATH "Installation prefix" FORCE
+	)
+endif()
+
+if(NOT Wireshark_PLUGINS_ENABLED)
+	message(WARNING "Wireshark was compiled without support for plugins")
+endif()
+
+# External plugins must define HAVE_SSIZE_T for the plugin toolchain.
+include(CheckTypeSize)
+check_type_size("ssize_t" SSIZE_T)
+
+set(CMAKE_C_VISIBILITY_PRESET hidden)
+if(CMAKE_COMPILER_IS_GNUCC)
+	set(CMAKE_C_FLAGS "-Wall -Wextra ${CMAKE_C_FLAGS}")
+endif()
+
+add_compile_definitions(
+	VERSION="${PROJECT_VERSION}"
+	$<$<BOOL:${HAVE_SSIZE_T}>:HAVE_SSIZE_T>
+)
+
+# DRM bundle: MDI/DI + FAC + SDC + MSC + RSCI + packet mode.
+# Hooks into the in-tree DCP (ETSI) dissector via "dcp-tpl.ptr".
+add_library(drm-di MODULE
+	mdi/packet-drm-di.c
+	mdi/packet-drm-fac.c
+	mdi/packet-drm-sdc.c
+	mdi/packet-drm-msc.c
+	mdi/packet-drm-rsci.c
+	mdi/packet-drm-packet-mode.c
+	mdi/reassemble2.c
+	mdi/crcdrm.c
+)
+set_target_properties(drm-di PROPERTIES PREFIX "" DEFINE_SYMBOL "")
+target_include_directories(drm-di PRIVATE mdi)
+target_link_libraries(drm-di epan)
+
+# MOT (Multimedia Object Transfer), hooks onto "drm-packet-mode".
+add_library(mot MODULE
+	mot/packet-mot.c
+)
+set_target_properties(mot PROPERTIES PREFIX "" DEFINE_SYMBOL "")
+target_link_libraries(mot epan)
+
+# Normal installation target to CMAKE_INSTALL_PREFIX (relocatable with
+# DESTDIR or cmake --install). By default CMAKE_INSTALL_PREFIX is configured
+# for Wireshark's system installation prefix.
+install(TARGETS drm-di mot
+	LIBRARY DESTINATION "${Wireshark_PLUGIN_LIBDIR}/epan" NAMELINK_SKIP
+)
+
+# Convenience target: copy the plugins straight into the plugin dir of the
+# Wireshark installation found by find_package (no install prefix involved).
+add_custom_target(copy_plugin
+	COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:drm-di> "${Wireshark_PLUGIN_INSTALL_DIR}/epan"
+	COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:mot> "${Wireshark_PLUGIN_INSTALL_DIR}/epan"
+	COMMENT "Installing plugins to: ${Wireshark_PLUGIN_INSTALL_DIR}/epan"
+)
