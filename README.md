@@ -15,8 +15,11 @@ These plugins dissect the **payload** of the ETSI Distribution & Communication
 Protocol. The DCP transport itself (AF/PFT layers, fragment reassembly and
 Reed-Solomon FEC) is already part of Wireshark's main tree
 (`epan/dissectors/packet-dcp-etsi.c`, ETSI TS 102 821). The `drm-di` plugin
-registers itself on that dissector's `dcp-tpl.ptr` tag table for the `DMDI`
-and `RSCI` tags, so the full decode chain is:
+takes over DCP-AF payload type `T` (the `dcp-af.pt` table): it runs
+Wireshark's own DCP-TPL dissector and then, when the `*ptr` tag says `DMDI`
+or `RSCI`, dissects the whole tag packet. (The in-tree `dcp-tpl.ptr` table is
+keyed by individual tag names, not by the `*ptr` protocol type, so it cannot
+be used for this.) The full decode chain is:
 
 ```
 UDP → DCP-PFT → DCP-AF → DCP-TPL → DRM-DI → FAC / SDC / MSC → packet mode → MOT
@@ -95,9 +98,13 @@ directory of your Wireshark installation (or use `cmake --install`).
 2. Load a DRM/MDI-over-DCP capture (DCP is detected heuristically on UDP, or
    use Decode As… → `DCP (ETSI)` on the relevant UDP port).
 3. The packet details should show `DRM-DI` with `DRM Fast Access Channel`,
-   `DRM Service Data Channel` and MSC stream subtrees; display filters
+   `DRM Service Data Channel (SDC)` and MSC stream subtrees; display filters
    `drm-di`, `drm-fac`, `drm-sdc`, `drm-msc`, `drm-packet`, `mot` are
    available.
+   
+## Tests
+
+Tested with Wireshark 4.7.3 with [https://github.com/Drm-tools/drm-test-recordings/blob/b569f62b784250cd6e561967928639f06752c3db/SourceForge-migration/DRM%20sample%20recordings/hf.pcap.gz](hf.pcap.gz file) on Manjaro. For build the test used GNU Make rather then ninja.
 
 ## History
 
