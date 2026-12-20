@@ -121,6 +121,11 @@ expect_frames rsci_short "drm-msc.str0.audio" "1 2 3"
 # not available one at a time, rdbv is 16n bits
 expect rscimisc "RSCI revision 6.0 is newer than the newest one decoded here (5.x)"
 reject normal "is newer than the newest one decoded here"
+# RSCI 4.x (TS 102 349 V3.1.1) is decoded as 5.0, with a warning; only
+# frame 4 of rscimisc is revision 4
+expect rscimisc "RSCI revision 4.0 (TS 102 349 V3.1.1) is decoded as revision 5.0 (V4.2.1)"
+expect_frames rscimisc "_ws.expert.message contains \"is decoded as revision 5.0\"" "4"
+expect_frames rsci_long "drm-di.rsci4" ""
 expect rscimisc "Latitude: 47.070805"
 expect rscimisc "longitude not available"
 expect rscimisc "rdbv is 3 bytes long, expected a multiple of 2"

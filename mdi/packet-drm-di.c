@@ -60,6 +60,7 @@ static int hf_di_info = -1;
 
 static expert_field ei_di_bad_length = EI_INIT;
 static expert_field ei_di_new_revision = EI_INIT;
+static expert_field ei_di_rsci4 = EI_INIT;
 
 /* Newest RSCI protocol revision this plugin follows: 5.0, ETSI TS 102 349
  * V4.2.1 (clause 6.6). A newer major revision may change existing tag
@@ -251,6 +252,14 @@ dissect_di_item(tvbuff_t *tvb, tvbuff_t *item_tvb, unsigned offset, const char *
       proto_tree_add_expert_format(di_tree, pinfo, &ei_di_new_revision, item_tvb, 4, 4,
           "RSCI revision %u.%u is newer than the newest one decoded here (%u.x); "
           "items may be shown wrongly", drm_data->maj, drm_data->min, RSCI_MAJOR_SUPPORTED);
+    /* Revision 4.x (TS 102 349 V3.1.1) still has CELP and HVXC audio, with
+     * 20 or 40 audio units per super frame in rafs; revision 5.0 reads a
+     * count of 17 or more as "partly unknown" (xHE-AAC), as decoded here. */
+    if (strcmp(prot, "RSCI") == 0 && drm_data->maj == 4)
+      proto_tree_add_expert_format(di_tree, pinfo, &ei_di_rsci4, item_tvb, 4, 4,
+          "RSCI revision %u.%u (TS 102 349 V3.1.1) is decoded as revision %u.0 (V4.2.1): "
+          "rafs counts of 17 or more (CELP and HVXC audio) are shown as \"partly unknown\"",
+          drm_data->maj, drm_data->min, RSCI_MAJOR_SUPPORTED);
   } else if (strcmp(tag, "robm") == 0) {
     if (bytes == 1) {
       drm_data->robm = tvb_get_uint8(item_tvb, 0);
@@ -516,7 +525,10 @@ proto_register_drm_di(void)
         "Tag item has the wrong length", EXPFILL }},
     { &ei_di_new_revision,
       { "drm-di.new_revision", PI_PROTOCOL, PI_WARN,
-        "Protocol revision newer than this dissector supports", EXPFILL }}
+        "Protocol revision newer than this dissector supports", EXPFILL }},
+    { &ei_di_rsci4,
+      { "drm-di.rsci4", PI_PROTOCOL, PI_WARN,
+        "RSCI revision 4.x decoded as revision 5.0", EXPFILL }}
   };
 
   /* Setup protocol subtree array */

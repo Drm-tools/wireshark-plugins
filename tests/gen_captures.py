@@ -25,7 +25,8 @@ Usage: gen_captures.py OUTDIR
                    the frame count wraps from FFFFFFFF to 0 on the way
   rsci_short.pcap  the same with short interleaving: no delay
   rscimisc.pcap    RSCI revision 6.0 (newer than supported), rgps with only
-                   the longitude not available, rdbv of odd length
+                   the longitude not available, rdbv of odd length;
+                   RSCI revision 4.0 (TS 102 349 V3.1.1) with an HVXC rafs
 """
 import struct, sys, os
 
@@ -393,7 +394,8 @@ def rscimisc():
         + struct.pack('>HBB', 2004, 3, 1) + struct.pack('>HH', 0, 0)
     return [af(ptr('RSCI', 6, 0) + tag('dlfc', b'\0\0\0\1') + tag('rpro', b'A'), 1),
             af(ptr('RSCI', 5, 0) + tag('dlfc', b'\0\0\0\2') + tag('rgps', gps), 2),
-            af(ptr('RSCI', 5, 0) + tag('dlfc', b'\0\0\0\3') + tag('rdbv', bytes([0x10, 0x80, 0x11])), 3)]
+            af(ptr('RSCI', 5, 0) + tag('dlfc', b'\0\0\0\3') + tag('rdbv', bytes([0x10, 0x80, 0x11])), 3),
+            af(ptr('RSCI', 4, 0) + tag('dlfc', b'\0\0\0\4') + tag('rafs', bytes([20, 0xe0, 0, 0, 0, 0])), 4)]
 
 if __name__ == '__main__':
     out = sys.argv[1]

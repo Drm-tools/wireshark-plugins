@@ -185,6 +185,9 @@ with Wireshark 4.7.3 on Manjaro (built with GNU Make rather than Ninja).
   revisions newer than 5.x; `rgps` latitude and longitude are "not
   available" one at a time; an `rdbv` of odd length is flagged; `cbws`,
   `cbwg` and `rmer` labels corrected.
+- 2026: RSCI revision 4.x streams (TS 102 349 V3.1.1) get a warning: they
+  are decoded as revision 5.0, whose `rafs` reads 17 or more audio units as
+  "partly unknown", while 4.x uses 20 and 40 for CELP and HVXC.
 
 ## Disclaimer
 
