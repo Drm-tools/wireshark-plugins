@@ -70,12 +70,21 @@ typedef struct _packet_flow_t {
   int last_ci;                /* -1 before the first packet */
 } packet_flow_t;
 
+/* RSCI frames whose multiplex state is kept, so MSC data can be read with
+ * the FAC/SDC it belongs to: 4 frames back with long interleaving, 5 in
+ * robustness mode E (TS 102 349 clause 5.3). A power of two, at least 6. */
+#define DRM_HIST_LEN 8
+
 /* Per-conversation state. It is only read and written on the first,
  * in-order pass over the capture; later passes work from the per-frame
  * snapshots taken by dissect_di(). */
 typedef struct _drm_conv_t {
   drm_data_t live;
   packet_flow_t flow[4][4];   /* [stream][packet id] */
+  /* RSCI: the state at the end of recent frames, by dlfc % DRM_HIST_LEN */
+  drm_data_t hist[DRM_HIST_LEN];
+  uint32_t hist_dlfc[DRM_HIST_LEN];
+  bool hist_valid[DRM_HIST_LEN];
 } drm_conv_t;
 
 /* Handed by the MSC dissector to its heuristic sub-dissectors as "data". */

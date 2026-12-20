@@ -29,6 +29,14 @@ void MjdToDate(uint32_t Mjd, uint32_t *Year, uint32_t *Month, uint32_t *Day);
  * NULL outside a DI tag packet. */
 drm_data_t *get_drm_data(packet_info *pinfo);
 
+/* The multiplex state that describes this frame's MSC streams (str0-str3).
+ * For MDI, and for RSCI with short interleaving, this is get_drm_data().
+ * For RSCI with long interleaving (or robustness mode E) the MSC data comes
+ * out of the de-interleaver 4 (5) frames after its FAC and SDC (TS 102 349
+ * clause 5.3), so this is the state as it was at the end of that earlier
+ * frame. It is read only. NULL outside a DI tag packet. */
+drm_data_t *get_drm_msc_data(packet_info *pinfo);
+
 /* The conversation state, for code that keeps first-pass bookkeeping such
  * as packet mode reassembly. NULL on later passes and outside DI. */
 drm_conv_t *get_drm_conv(packet_info *pinfo);

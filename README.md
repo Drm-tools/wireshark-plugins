@@ -8,7 +8,7 @@ ported to the modern Wireshark 4.x plugin API.
 
 | Module | Protocols | References |
 |---|---|---|
-| `mdi/` → `drm-di` plugin | DRM MDI/DI, FAC, SDC (data entities 0–12 and 14), MSC streams 0–3, DRM packet mode, RSCI | ETSI TS 102 820 (MDI), ETSI ES 201 980 (DRM), ETSI TS 102 349 (RSCI) |
+| `mdi/` → `drm-di` plugin | DRM MDI/DI, FAC, SDC (data entities 0–12 and 14), MSC streams 0–3, DRM packet mode, RSCI | ETSI TS 102 820 V4.1.1 (MDI), ETSI ES 201 980 (DRM), ETSI TS 102 349 V4.2.1 (RSCI, protocol revision 5.0) |
 | `mot/` → `mot` plugin | MOT (Multimedia Object Transfer) data groups, directory, segmentation | ETSI EN 301 234 / DAB MOT |
 
 These plugins dissect the **payload** of the ETSI Distribution & Communication
@@ -135,8 +135,8 @@ packaged tshark, and uploads `drm-di.so` and `mot.so` as artifacts.
 `tests/gen_captures.py` writes a set of synthetic DRM captures (MDI with
 FAC, SDC, audio and a packet mode stream carrying MOT, an RSCI frame, a
 robustness mode E frame, and some deliberately hostile packet mode
-streams, FAC/SDC blocks with bad CRCs, a reconfiguration, and a truncated
-tag item). `tests/check.sh` generates them and runs `tshark` over each,
+streams, FAC/SDC blocks with bad CRCs, a reconfiguration, a truncated
+tag item, and RSCI streams with long and short interleaving). `tests/check.sh` generates them and runs `tshark` over each,
 one pass and two, with the installed plugins:
 
 ```sh
@@ -178,6 +178,13 @@ with Wireshark 4.7.3 on Manjaro (built with GNU Make rather than Ninja).
   hierarchical modulation, DAB Band I and L-band codes are shown as
   reserved, as in V4; FAC service descriptor 30 and application ids follow
   ES 201 980 V4 and TS 101 968 V1.4.1.
+- 2026: RSCI follows TS 102 349 V4.2.1 (protocol revision 5.0): with long
+  interleaving (or in robustness mode E) the MSC streams of an RSCI frame
+  are decoded with the FAC and SDC of the frame 4 (5) frames earlier, as
+  clause 5.3 has them, found by the `dlfc` count; a warning for RSCI
+  revisions newer than 5.x; `rgps` latitude and longitude are "not
+  available" one at a time; an `rdbv` of odd length is flagged; `cbws`,
+  `cbwg` and `rmer` labels corrected.
 
 ## Disclaimer
 

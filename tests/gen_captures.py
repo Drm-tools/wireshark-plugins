@@ -19,6 +19,13 @@ Usage: gen_captures.py OUTDIR
                    type 10 (transmission ends at the reconfiguration),
                    xHE-AAC at 9.6 kHz and a packet stream after them;
                    FAC service descriptor 30 (Warning/Alarm)
+  rsci_long.pcap   RSCI with long interleaving: the multiplex changes in
+                   the second super frame, and the MSC data keeps the old
+                   description for 4 more frames (TS 102 349 clause 5.3.2);
+                   the frame count wraps from FFFFFFFF to 0 on the way
+  rsci_short.pcap  the same with short interleaving: no delay
+  rscimisc.pcap    RSCI revision 6.0 (newer than supported), rgps with only
+                   the longitude not available, rdbv of odd length
 """
 import struct, sys, os
 
@@ -70,9 +77,9 @@ def pcap(path, payloads):
 
 # ---------------------------------------------------------------- DRM bits
 def fac(identity, nserv, services, rm=0, so=3, toggle=0, msc_mode=0, sdc_mode=0,
-        recon=0, bad_crc=False):
+        recon=0, bad_crc=False, depth=0):
     b = Bits()
-    b.put(0, 1).put(identity, 2).put(rm, 1).put(so, 3).put(0, 1)
+    b.put(0, 1).put(identity, 2).put(rm, 1).put(so, 3).put(depth, 1)
     b.put(msc_mode, 2).put(sdc_mode, 1).put(nserv, 4).put(recon, 3).put(toggle, 1).put(0, 1)
     for (sid, short, lang, is_data, desc) in services:
         b.put(sid, 24).put(short, 2).put(0, 1).put(lang, 4).put(is_data, 1).put(desc, 5).put(0, 1).put(0, 6)
@@ -360,11 +367,42 @@ def evil_ci():
     t += tag('str0', p0 + p2 + p3)
     return [af(t, 1)]
 
+def rsci_interleave(depth):
+    # Two and a half super frames of RSCI. Super frame 1 describes stream 0
+    # as audio; from frame 3 on the SDC carries a different multiplex
+    # description and no type 9, so stream 0 is no longer described.
+    # With long interleaving (depth 0) the MSC data in frame n belongs with
+    # the FAC/SDC of frame n-4, so frames 4-6 (dlfc 2-4) still hold audio.
+    svc = [(0x123456, 0, 5, 0, 9)]
+    old = [type0(0, 1, [(0, 200)]), type9(0, 0, 0, 1, 2, 3, 0)]
+    new = [type0(0, 1, [(0, 150)])]
+    pk = []
+    for n in range(8):
+        dlfc = (0xfffffffe + n) & 0xffffffff
+        t = ptr('RSCI', 5, 0) + tag('dlfc', struct.pack('>I', dlfc)) + tag('rpro', b'A')
+        t += tag('fac_', fac(n % 3, 4, svc, depth=depth))
+        if n % 3 == 0:
+            t += tag('sdc_', sdc(0, old if n == 0 else new, 40))
+        t += tag('robm', b'\x00') + tag('str0', bytes(200))
+        pk.append(af(t, n))
+    return pk
+
+def rscimisc():
+    lat = bytes.fromhex('002F043F92')   # 47 4.24832' N (TS 102 349 rgps example 1)
+    gps = bytes([1, 7]) + lat + b'\xff' * 5 + bytes.fromhex('0123DF') + bytes([12, 34, 56]) \
+        + struct.pack('>HBB', 2004, 3, 1) + struct.pack('>HH', 0, 0)
+    return [af(ptr('RSCI', 6, 0) + tag('dlfc', b'\0\0\0\1') + tag('rpro', b'A'), 1),
+            af(ptr('RSCI', 5, 0) + tag('dlfc', b'\0\0\0\2') + tag('rgps', gps), 2),
+            af(ptr('RSCI', 5, 0) + tag('dlfc', b'\0\0\0\3') + tag('rdbv', bytes([0x10, 0x80, 0x11])), 3)]
+
 if __name__ == '__main__':
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
     for name, fn in [('normal', normal), ('modee', modee), ('evil_seq', evil_seq),
                      ('evil_reasm', evil_reasm), ('evil_ci', evil_ci),
                      ('badcrc', badcrc), ('reconfig', reconfig), ('badtag', badtag),
-                     ('sdcmisc', sdcmisc)]:
+                     ('sdcmisc', sdcmisc),
+                     ('rsci_long', lambda: rsci_interleave(0)),
+                     ('rsci_short', lambda: rsci_interleave(1)),
+                     ('rscimisc', rscimisc)]:
         pcap(os.path.join(out, name + '.pcap'), fn())

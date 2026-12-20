@@ -139,7 +139,9 @@ dissect_msc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int s)
   drm_msc_ctx_t *ctx = wmem_new0(pinfo->pool, drm_msc_ctx_t);
   stream_t *sd;
 
-  ctx->drm = get_drm_data(pinfo);
+  /* In RSCI with long interleaving, the FAC/SDC of an earlier frame
+   * describe this MSC data (TS 102 349 clause 5.3). */
+  ctx->drm = get_drm_msc_data(pinfo);
   ctx->stream = s;
 
   /* this allows external sub-dissectors for the msc */

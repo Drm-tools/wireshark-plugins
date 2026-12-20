@@ -51,7 +51,7 @@ expect_fields() {
     echo "FAIL: $1: $2 is \"$got\", expected \"$3\""; fail=1
   fi
 }
-for c in normal modee badcrc badtag sdcmisc; do
+for c in normal modee badcrc badtag sdcmisc rscimisc; do
   "$TSHARK" -r "$DIR/$c.pcap" -V > "$DIR/$c.txt" 2>/dev/null
 done
 "$TSHARK" -r "$DIR/reconfig.pcap" -Y "frame.number==5" -V > "$DIR/reconfig5.txt" 2>/dev/null
@@ -112,7 +112,20 @@ expect_frames sdcmisc "drm-packet" "1"
 # packet mode reassembly
 expect_frames evil_ci "drm-packet.ci_gap" "1"
 expect_frames evil_reasm "len(drm-packet.data_unit) == 211" "1"
-if grep -q "Malformed" "$DIR/normal.txt" "$DIR/modee.txt" "$DIR/badcrc.txt" "$DIR/sdcmisc.txt"; then
+# RSCI with long interleaving: the MSC data lags its FAC/SDC by 4 frames
+# (TS 102 349 clause 5.3.2), so the audio description holds until frame 7;
+# frames 1-3 have no earlier state yet and use the current one
+expect_frames rsci_long "drm-msc.str0.audio" "1 2 3 5 6 7"
+expect_frames rsci_short "drm-msc.str0.audio" "1 2 3"
+# RSCI revision check (TS 102 349 V4.2.1 is revision 5.0), rgps fields
+# not available one at a time, rdbv is 16n bits
+expect rscimisc "RSCI revision 6.0 is newer than the newest one decoded here (5.x)"
+reject normal "is newer than the newest one decoded here"
+expect rscimisc "Latitude: 47.070805"
+expect rscimisc "longitude not available"
+expect rscimisc "rdbv is 3 bytes long, expected a multiple of 2"
+"$TSHARK" -r "$DIR/rsci_long.pcap" -V > "$DIR/rsci_long.txt" 2>/dev/null
+if grep -q "Malformed" "$DIR/normal.txt" "$DIR/modee.txt" "$DIR/badcrc.txt" "$DIR/sdcmisc.txt" "$DIR/rsci_long.txt"; then
   echo "FAIL: malformed packet in a well-formed capture"; fail=1
 fi
 

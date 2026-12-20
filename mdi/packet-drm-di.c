@@ -9,8 +9,8 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * Protocol info
- * Ref: ETSI DRM MDI (ETSI TS 102 820)
- *      ETSI DRM RSCI (ETSI TS 102 349)
+ * Ref: ETSI DRM MDI (ETSI TS 102 820 V4.1.1)
+ *      ETSI DRM RSCI (ETSI TS 102 349 V4.2.1, protocol revision 5.0)
  *
  * This plugin takes over DCP-AF payload type 'T' from the in-tree DCP (ETSI)
  * dissector (packet-dcp-etsi.c), still runs the in-tree TAG packet dissector,
@@ -59,6 +59,12 @@ static int hf_di_dlfc = -1;
 static int hf_di_info = -1;
 
 static expert_field ei_di_bad_length = EI_INIT;
+static expert_field ei_di_new_revision = EI_INIT;
+
+/* Newest RSCI protocol revision this plugin follows: 5.0, ETSI TS 102 349
+ * V4.2.1 (clause 6.6). A newer major revision may change existing tag
+ * items, so its packets are decoded with a warning. */
+#define RSCI_MAJOR_SUPPORTED 5
 
 /* Initialize the subtree pointers */
 static int ett_di = -1;
@@ -80,7 +86,15 @@ static const value_string robm_vals[] = {
 typedef struct {
   drm_data_t *data;
   drm_conv_t *conv;
+  drm_data_t *msc;  /* state for the MSC streams, if not data; see get_drm_msc_data() */
 } drm_pinfo_t;
+
+/* What dissect_di() needs to know about a tag packet before its items. */
+typedef struct {
+  bool is_rsci;
+  bool has_dlfc;
+  uint32_t dlfc;
+} di_packet_info_t;
 
 drm_data_t *
 get_drm_data(packet_info *pinfo)
@@ -96,9 +110,52 @@ get_drm_conv(packet_info *pinfo)
   return p ? p->conv : NULL;
 }
 
-/* Choose the state this dissection of the frame works on; see get_drm_data(). */
+drm_data_t *
+get_drm_msc_data(packet_info *pinfo)
+{
+  drm_pinfo_t *p = (drm_pinfo_t *)p_get_proto_data(pinfo->pool, pinfo, proto_drm_di, 0);
+  if (p == NULL)
+    return NULL;
+  return p->msc ? p->msc : p->data;
+}
+
+/* How many RSCI frames the MSC data lags its FAC and SDC (TS 102 349
+ * clauses 5.3.1-5.3.3): none with short interleaving, 4 with long
+ * interleaving (modes A-D), 5 with the fixed interleaver of mode E. */
+static unsigned
+rsci_msc_delay(const drm_data_t *d)
+{
+  if (!d->fac_seen)
+    return 0;
+  if (d->rm_flag)
+    return 5;
+  return d->interleaver_depth == 0 ? 4 : 0;
+}
+
+/* First pass, RSCI: the state at the end of frame dlfc - delay, if it was
+ * seen; the MSC data in frame dlfc belongs with that frame's FAC and SDC. */
+static drm_data_t *
+rsci_delayed_state(drm_conv_t *conv, const di_packet_info_t *info)
+{
+  unsigned delay, idx;
+  uint32_t want;
+
+  if (!info->is_rsci || !info->has_dlfc)
+    return NULL;
+  delay = rsci_msc_delay(&conv->live);
+  if (delay == 0)
+    return NULL;
+  want = info->dlfc - delay;  /* the count wraps modulo 2^32 */
+  idx = want % DRM_HIST_LEN;
+  if (!conv->hist_valid[idx] || conv->hist_dlfc[idx] != want)
+    return NULL;  /* not seen (capture start, lost frame): use the current state */
+  return &conv->hist[idx];
+}
+
+/* Choose the state this dissection of the frame works on; see get_drm_data()
+ * and get_drm_msc_data(). */
 static void
-setup_drm_state(packet_info *pinfo)
+setup_drm_state(packet_info *pinfo, const di_packet_info_t *info)
 {
   drm_pinfo_t *p = (drm_pinfo_t *)p_get_proto_data(pinfo->pool, pinfo, proto_drm_di, 0);
   if (p != NULL)
@@ -115,12 +172,19 @@ setup_drm_state(packet_info *pinfo)
   }
 
   drm_data_t *start = (drm_data_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_drm_di, 0);
+  drm_data_t *msc = (drm_data_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_drm_di, 1);
   p = wmem_new0(pinfo->pool, drm_pinfo_t);
   if (!PINFO_FD_VISITED(pinfo)) {
     if (start == NULL) {
+      drm_data_t *delayed = rsci_delayed_state(conv, info);
       start = wmem_new(wmem_file_scope(), drm_data_t);
       *start = conv->live;
       p_add_proto_data(wmem_file_scope(), pinfo, proto_drm_di, 0, start);
+      if (delayed != NULL) {
+        msc = wmem_new(wmem_file_scope(), drm_data_t);
+        *msc = *delayed;
+        p_add_proto_data(wmem_file_scope(), pinfo, proto_drm_di, 1, msc);
+      }
     }
     p->data = &conv->live;
     p->conv = conv;
@@ -129,6 +193,11 @@ setup_drm_state(packet_info *pinfo)
     if (start != NULL)
       *p->data = *start;
     p->conv = NULL;
+  }
+  if (msc != NULL) {
+    /* a scratch copy: MSC sub-dissectors get a non-const pointer */
+    p->msc = wmem_new(pinfo->pool, drm_data_t);
+    *p->msc = *msc;
   }
   p_add_proto_data(pinfo->pool, pinfo, proto_drm_di, 0, p);
 }
@@ -176,6 +245,12 @@ dissect_di_item(tvbuff_t *tvb, tvbuff_t *item_tvb, unsigned offset, const char *
     drm_data->min = tvb_get_ntohs(item_tvb, 6);
     char *prot = (char *)tvb_get_string_enc(pinfo->pool, item_tvb, 0, 4, ENC_ASCII);
     proto_item_append_text(ti, " %s rev %u.%u", prot, drm_data->maj, drm_data->min);
+    /* TS 102 349 clause 6.6: a new major revision may change existing tag
+     * items, and older implementations should not rely on decoding it. */
+    if (strcmp(prot, "RSCI") == 0 && drm_data->maj > RSCI_MAJOR_SUPPORTED)
+      proto_tree_add_expert_format(di_tree, pinfo, &ei_di_new_revision, item_tvb, 4, 4,
+          "RSCI revision %u.%u is newer than the newest one decoded here (%u.x); "
+          "items may be shown wrongly", drm_data->maj, drm_data->min, RSCI_MAJOR_SUPPORTED);
   } else if (strcmp(tag, "robm") == 0) {
     if (bytes == 1) {
       drm_data->robm = tvb_get_uint8(item_tvb, 0);
@@ -213,6 +288,30 @@ dissect_di_item(tvbuff_t *tvb, tvbuff_t *item_tvb, unsigned offset, const char *
   }
 }
 
+/* Find the protocol (*ptr) and the frame count (dlfc) before the items are
+ * dissected: tag items may come in any order (TS 102 349 clause 6.3). */
+static void
+scan_di_packet(tvbuff_t *tvb, di_packet_info_t *info)
+{
+  unsigned offset = 0;
+  unsigned len = tvb_captured_length(tvb);
+
+  memset(info, 0, sizeof(*info));
+  while (len - offset >= 8) {
+    uint32_t bits = tvb_get_ntohl(tvb, offset + 4);
+    uint32_t bytes = bits / 8 + ((bits % 8) ? 1 : 0);
+    if (bytes > len - offset - 8)
+      break;
+    if (tvb_memeql(tvb, offset, (const uint8_t *)"*ptr", 4) == 0 && bytes >= 4)
+      info->is_rsci = tvb_memeql(tvb, offset + 8, (const uint8_t *)"RSCI", 4) == 0;
+    else if (tvb_memeql(tvb, offset, (const uint8_t *)"dlfc", 4) == 0 && bytes == 4) {
+      info->has_dlfc = true;
+      info->dlfc = tvb_get_ntohl(tvb, offset + 8);
+    }
+    offset += 8 + bytes;
+  }
+}
+
 static int
 dissect_di(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
@@ -221,8 +320,11 @@ dissect_di(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
   unsigned len = tvb_captured_length(tvb);
   proto_item *ti;
   drm_data_t *drm_data;
+  drm_conv_t *conv;
+  di_packet_info_t info;
 
-  setup_drm_state(pinfo);
+  scan_di_packet(tvb, &info);
+  setup_drm_state(pinfo, &info);
   drm_data = get_drm_data(pinfo);
 
   /* Clear out stuff in the info column */
@@ -264,6 +366,16 @@ dissect_di(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
     if (bytes > len - offset)
       break;
     offset += bytes;
+  }
+
+  /* First pass, RSCI: keep this frame's final state, for the MSC data that
+   * comes out of the de-interleaver in a later frame. */
+  conv = get_drm_conv(pinfo);
+  if (conv != NULL && info.is_rsci && info.has_dlfc) {
+    unsigned idx = info.dlfc % DRM_HIST_LEN;
+    conv->hist[idx] = conv->live;
+    conv->hist_dlfc[idx] = info.dlfc;
+    conv->hist_valid[idx] = true;
   }
   return tvb_captured_length(tvb);
 }
@@ -401,7 +513,10 @@ proto_register_drm_di(void)
   static ei_register_info ei[] = {
     { &ei_di_bad_length,
       { "drm-di.bad_length", PI_MALFORMED, PI_ERROR,
-        "Tag item has the wrong length", EXPFILL }}
+        "Tag item has the wrong length", EXPFILL }},
+    { &ei_di_new_revision,
+      { "drm-di.new_revision", PI_PROTOCOL, PI_WARN,
+        "Protocol revision newer than this dissector supports", EXPFILL }}
   };
 
   /* Setup protocol subtree array */

@@ -10,7 +10,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * Ref:
- *      ETSI DRM RSCI (ETSI TS 102 349)
+ *      ETSI DRM RSCI (ETSI TS 102 349 V4.2.1, protocol revision 5.0)
  */
 
 #include <epan/packet.h>
@@ -227,16 +227,19 @@ dissect_rgps(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_
     proto_tree_add_item(gps_tree, hf_di_rgps_sats, tvb, offset, 1, ENC_BIG_ENDIAN);
   offset++;
 
+  /* each is FFFF_FF_FFFF when not available, independently of the other */
   latitude = rgps_degrees(tvb, offset, &lat_ok);
   longitude = rgps_degrees(tvb, offset + 5, &long_ok);
-  if (!lat_ok || !long_ok) {
-    proto_tree_add_protocol_format(gps_tree, proto_rsci, tvb, offset, 10, "position not available");
-  } else {
+  if (lat_ok)
     proto_tree_add_double_format_value(gps_tree, hf_di_rgps_lat, tvb, offset, 5, latitude,
         "%f", latitude);
+  else
+    proto_tree_add_protocol_format(gps_tree, proto_rsci, tvb, offset, 5, "latitude not available");
+  if (long_ok)
     proto_tree_add_double_format_value(gps_tree, hf_di_rgps_long, tvb, offset + 5, 5, longitude,
         "%f", longitude);
-  }
+  else
+    proto_tree_add_protocol_format(gps_tree, proto_rsci, tvb, offset + 5, 5, "longitude not available");
   offset += 10;
 
   if (tvb_get_ntoh24(tvb, offset) == 0xffffff) {
@@ -305,8 +308,9 @@ dissect_rfre(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_
   return tvb_captured_length(tvb);
 }
 
+/* n signal strength values of 2 bytes each (16n bits) */
 static int
-dissect_rdbv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void *data _U_)
+dissect_rdbv(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
   unsigned bytes = tvb_captured_length(tvb);
 
@@ -316,6 +320,9 @@ dissect_rdbv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void *data
       float db = di_tvb_get_fixed(tvb, off, true);
       proto_tree_add_float_format_value(tree, hf_di_rdbv, tvb, off, 2, db, "%f dBuV", db);
     }
+    if (bytes % 2 != 0)
+      proto_tree_add_expert_format(tree, pinfo, &ei_rsci_bad_length, tvb, bytes - 1, 1,
+          "rdbv is %u bytes long, expected a multiple of 2", bytes);
   } else {
     proto_tree_add_protocol_format(tree, proto_rsci, tvb, 0, 0, "rdbv (not available)");
   }
@@ -824,7 +831,7 @@ proto_register_drm_rsci(int proto)
     {&hf_di_rmer,
      {"MER", "drm-di.rmer",
       FT_FLOAT, BASE_NONE, NULL, 0,
-      "Modulation Error Rate (dB)", HFILL}
+      "Modulation Error Ratio (dB)", HFILL}
      },
     {&hf_di_rwmm,
      {"Weighted MER (MSC)", "drm-di.rwmm",
@@ -882,14 +889,14 @@ proto_register_drm_rsci(int proto)
       "required on/off state", HFILL}
      },
     {&hf_di_cbws,
-     {"bandwidth command", "drm-di.cbws",
+     {"bandwidth command (smaller or equal)", "drm-di.cbws",
       FT_FLOAT, BASE_NONE, NULL, 0,
-      "required bandwidth (kHz)", HFILL}
+      "IF filter bandwidth (kHz): the widest available that is not wider", HFILL}
      },
     {&hf_di_cbwg,
-     {"bandwidth gain command", "drm-di.cbwg",
+     {"bandwidth command (greater or equal)", "drm-di.cbwg",
       FT_FLOAT, BASE_NONE, NULL, 0,
-      "required bandwidth gain (kHz)", HFILL}
+      "IF filter bandwidth (kHz): the narrowest available that is not narrower", HFILL}
      },
     {&hf_di_cser,
      {"required service", "drm-di.cser",
