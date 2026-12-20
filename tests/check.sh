@@ -51,10 +51,11 @@ expect_fields() {
     echo "FAIL: $1: $2 is \"$got\", expected \"$3\""; fail=1
   fi
 }
-for c in normal modee badcrc badtag; do
+for c in normal modee badcrc badtag sdcmisc; do
   "$TSHARK" -r "$DIR/$c.pcap" -V > "$DIR/$c.txt" 2>/dev/null
 done
 "$TSHARK" -r "$DIR/reconfig.pcap" -Y "frame.number==5" -V > "$DIR/reconfig5.txt" 2>/dev/null
+"$TSHARK" -r "$DIR/badcrc.pcap" -Y "frame.number==3" -V > "$DIR/badcrc3.txt" 2>/dev/null
 expect normal "Type 1: label for service 0: Rádió Ö"
 expect normal "Type 8: Date & Time 19/12/2026 (61393) 21:30 (local time offset +1.0 h)"
 expect normal "MJD: 61393"
@@ -62,7 +63,9 @@ expect normal "Type 10: FAC channel parameters for the next configuration"
 expect normal "95000 kHz"
 expect normal "text in stream 0: 54585421"
 expect normal "MOT directory, transport id 4660, segment 0"
-expect normal "Latitude: -33.875000"
+# TS 102 349 rgps: DD + (M + mm/65536)/60, the minutes add whatever the sign
+expect normal "Latitude: -32.125000"
+expect normal "Longitude: -69.329167"
 expect normal "heading: 270"
 expect normal "signal strength: -10.500000 dBuV"
 expect normal "str0 BER 0.060000 (300/5000)"
@@ -78,10 +81,16 @@ expect_fields modee drm-fac.frame_number "0 1 2 3"
 expect modee "Interleaver Depth: 600 ms (0)"
 expect modee "MSC Mode: 16-QAM (0)"
 expect modee "SDC Mode: 4-QAM, code rate 0.5 (0)"
+# mode E FAC: CRC in bits 108-115, then 4 alignment bits (TS 102 820 5.1.3)
+expect_fields modee drm-fac.crc_ok "True True True True"
+# protection level 1 with 16-QAM in mode E has code rate 0.41
+expect modee "Protection (part A): 1 (code rate 0.41)"
 # a FAC or SDC with a bad CRC is shown but changes nothing
 expect badcrc "Bad FAC CRC"
 expect badcrc "Bad SDC CRC"
-reject badcrc "hierarchical protection"
+# frame 3's bad FAC claims a reserved MSC mode; the good SDC next to it is
+# still read with the 64-QAM code rates of the last good FAC
+expect badcrc3 "Protection (part B): 1 (code rate 0.6)"
 reject badcrc "audio in stream 1"
 expect_frames badcrc "drm-packet" "1 2 3"
 # packet FEC (type 14) holds until the reconfiguration, and a smaller
@@ -93,10 +102,17 @@ expect reconfig5 "audio in stream 0"
 expect badtag "DRM Fast Access Channel (FAC)"
 expect badtag "xxxx claims 800 bytes, but only 2 are left in the tag packet"
 expect badtag "robm is 2 bytes long, expected 1"
+# SDC: CA parameters, a zero-length type 10 (transmission ends at the
+# reconfiguration) that must not hide the entities after it, xHE-AAC rates
+expect sdcmisc "Audio CA: True"
+expect sdcmisc "transmission is discontinued at the reconfiguration"
+expect sdcmisc "audio sample rate: 9.6 kHz (0)"
+expect sdcmisc "Service Descriptor: Warning/Alarm announcement active (30)"
+expect_frames sdcmisc "drm-packet" "1"
 # packet mode reassembly
 expect_frames evil_ci "drm-packet.ci_gap" "1"
 expect_frames evil_reasm "len(drm-packet.data_unit) == 211" "1"
-if grep -q "Malformed" "$DIR/normal.txt" "$DIR/modee.txt" "$DIR/badcrc.txt"; then
+if grep -q "Malformed" "$DIR/normal.txt" "$DIR/modee.txt" "$DIR/badcrc.txt" "$DIR/sdcmisc.txt"; then
   echo "FAIL: malformed packet in a well-formed capture"; fail=1
 fi
 

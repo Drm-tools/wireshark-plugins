@@ -15,6 +15,10 @@ Usage: gen_captures.py OUTDIR
   badcrc.pcap      FAC and SDC with bad CRCs, which must not change state
   reconfig.pcap    packet FEC, a reconfiguration, then a smaller multiplex
   badtag.pcap      last tag item runs past the end of the packet
+  sdcmisc.pcap     SDC with conditional access (type 2), a zero-length
+                   type 10 (transmission ends at the reconfiguration),
+                   xHE-AAC at 9.6 kHz and a packet stream after them;
+                   FAC service descriptor 30 (Warning/Alarm)
 """
 import struct, sys, os
 
@@ -73,7 +77,11 @@ def fac(identity, nserv, services, rm=0, so=3, toggle=0, msc_mode=0, sdc_mode=0,
     for (sid, short, lang, is_data, desc) in services:
         b.put(sid, 24).put(short, 2).put(0, 1).put(lang, 4).put(is_data, 1).put(desc, 5).put(0, 1).put(0, 6)
     if rm:
-        b.put(0, 4)  # alignment
+        # Mode E (ES 201 980 6.3.5, TS 102 820 5.1.3): the CRC covers the
+        # 108 parameter bits plus 4 zero bits that are not transmitted, and
+        # is followed by 4 alignment bits set to 0.
+        crc = crc8((b.v << 4).to_bytes(14, 'big')) ^ (0xff if bad_crc else 0)
+        return ((((b.v << 8) | crc) << 4)).to_bytes(15, 'big')
     d = b.bytes()
     return d + bytes([crc8(d) ^ (0xff if bad_crc else 0)])
 
@@ -268,9 +276,9 @@ def bc_frame(n, fac_item, sdc_item, with_str1=True):
 
 def badcrc():
     # A FAC and an SDC with bad CRCs must not change the multiplex state:
-    # frame 2 claims hierarchical modulation (FAC) and an audio stream 1
-    # (SDC); frame 3 repeats the bad FAC next to a good SDC, whose type 0
-    # must still be read as non-hierarchical.
+    # frame 2 claims a reserved MSC mode (FAC) and an audio stream 1 (SDC);
+    # frame 3 repeats the bad FAC next to a good SDC, whose type 0 must
+    # still be read with the MSC mode of the last good FAC.
     bad_ent = [type0(0, 1, [(0, 200), (0, 3 * (BC_PLEN + 3))]),
                type9(1, 1, 0, 0, 0, 3, 0)]
     return [
@@ -311,6 +319,17 @@ def badtag():
     t += b'xxxx' + struct.pack('>I', 800 * 8) + b'\0\0'
     return [af(t, 1)]
 
+def sdcmisc():
+    # A zero-length type 10 is legal (ES 201 980 6.4.3.11) and must not
+    # stop the type 9 and type 5 entities after it from being read.
+    ca = entity(2, 0, (1 << 2) | 0b10, b'\xaa\xbb')      # Short Id 1, audio CA
+    type10_stop = bytes([(0 << 1) | 1, (10 << 4) | 0])
+    ent = [type0(0, 1, [(0, 200), (0, 3 * (BC_PLEN + 3))]), ca, type10_stop,
+           type9(0, 0, 3, 0, 0, 0, 0, b'\x12'),
+           type5_packet(1, 1, 0, 0, 0, BC_PLEN)]
+    svc = [(0x123456, 0, 5, 0, 30)]
+    return [bc_frame(0, fac(0, 4, svc), sdc(0, ent, 40))]
+
 def evil_seq():
     # packet length 1, 500 packets of 4 bytes in str3, data unit indicator set
     ent = [type0(0, 0, [(0, 10), (0, 10), (0, 10), (0, 2000)]),
@@ -346,5 +365,6 @@ if __name__ == '__main__':
     os.makedirs(out, exist_ok=True)
     for name, fn in [('normal', normal), ('modee', modee), ('evil_seq', evil_seq),
                      ('evil_reasm', evil_reasm), ('evil_ci', evil_ci),
-                     ('badcrc', badcrc), ('reconfig', reconfig), ('badtag', badtag)]:
+                     ('badcrc', badcrc), ('reconfig', reconfig), ('badtag', badtag),
+                     ('sdcmisc', sdcmisc)]:
         pcap(os.path.join(out, name + '.pcap'), fn())

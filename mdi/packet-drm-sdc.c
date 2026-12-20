@@ -21,6 +21,8 @@
 #include <epan/packet.h>
 #include <epan/expert.h>
 #include <epan/tfs.h>
+#include <epan/exceptions.h>
+#include <epan/show_exception.h>
 #include <string.h>
 #include "packet-drm-di.h"
 #include "drm-data.h"
@@ -46,13 +48,12 @@ static int hf_sdc_text_flag = -1;
 static int hf_sdc_enhancement_flag = -1;
 static int hf_sdc_coder_field = -1;
 static int hf_sdc_codec_config = -1;
+static int hf_sdc_mps_mode = -1;
 static int hf_sdc_label = -1;
 static int hf_sdc_prot_a = -1;
 static int hf_sdc_prot_b = -1;
-static int hf_sdc_prot_hier = -1;
 static int hf_sdc_data_len_a = -1;
 static int hf_sdc_data_len_b = -1;
-static int hf_sdc_data_len_hier = -1;
 static int hf_sdc_packet_flag = -1;
 static int hf_sdc_app_data = -1;
 static int hf_sdc_data_unit_indicator = -1;
@@ -60,7 +61,8 @@ static int hf_sdc_packet_id = -1;
 static int hf_sdc_data_enhancement_flag = -1;
 static int hf_sdc_application_domain = -1;
 static int hf_sdc_packet_length = -1;
-static int hf_sdc_ca_id = -1;
+static int hf_sdc_audio_ca_flag = -1;
+static int hf_sdc_data_ca_flag = -1;
 static int hf_sdc_ca_data = -1;
 static int hf_sdc_region_id = -1;
 static int hf_sdc_latitude = -1;
@@ -113,17 +115,17 @@ static const value_string audio_coding_vals[] = {
 	{ 0,	NULL }
 };
 
-/* AAC, and the former CELP/HVXC codecs */
+/* AAC (ES 201 980 V4; 000 and 010 were for CELP/HVXC and are reserved) */
 static const value_string sample_rate_vals[] = {
-	{ 0,	"8 kHz" },
 	{ 1,	"12 kHz" },
-	{ 2,	"16 kHz" },
 	{ 3,	"24 kHz" },
 	{ 5,	"48 kHz" },
 	{ 0,	NULL }
 };
 
 static const value_string xhe_sample_rate_vals[] = {
+	{ 0,	"9.6 kHz" },
+	{ 1,	"12 kHz" },
 	{ 2,	"16 kHz" },
 	{ 3,	"19.2 kHz" },
 	{ 4,	"24 kHz" },
@@ -133,13 +135,50 @@ static const value_string xhe_sample_rate_vals[] = {
 	{ 0,	NULL }
 };
 
-static const value_string fac_protection_vals[] = {
-	{ 0,	"0.5" },
-	{ 1,	"0.6 (0.62 if MSC uses 16-QAM)" },
-	{ 2,	"0.71" },
-	{ 3,	"0.78" },
+static const value_string audio_mode_vals[] = {
+	{ 0,	"mono" },
+	{ 1,	"parametric stereo" },
+	{ 2,	"stereo" },
 	{ 0,	NULL }
 };
+
+/* xHE-AAC has no parametric stereo mode */
+static const value_string xhe_audio_mode_vals[] = {
+	{ 0,	"mono" },
+	{ 2,	"stereo" },
+	{ 0,	NULL }
+};
+
+/* MPEG Surround mode, the first 3 bits of the coder field */
+static const value_string mps_mode_vals[] = {
+	{ 0,	"no MPS information" },
+	{ 2,	"MPS with 5.1 output channels" },
+	{ 3,	"MPS with 7.1 output channels" },
+	{ 7,	"other (from the MPS data stream)" },
+	{ 0,	NULL }
+};
+
+/* Overall MSC code rate per protection level (ES 201 980 clause 7), by
+ * RM flag and MSC mode; NULL where the level is not defined. */
+static const char *
+msc_code_rate(const drm_data_t *d, unsigned level)
+{
+  static const char *qam64[4]   = { "0.5", "0.6", "0.71", "0.78" };
+  static const char *qam16[4]   = { "0.5", "0.62", NULL, NULL };
+  static const char *e_qam16[4] = { "0.33", "0.41", "0.5", "0.62" };
+  static const char *e_qam4[4]  = { "0.25", "0.33", "0.4", "0.5" };
+
+  if (d == NULL || !d->fac_seen || level > 3)
+    return NULL;
+  switch (d->msc_mode) {
+    case 0:
+      return d->rm_flag ? e_qam16[level] : qam64[level];
+    case 3:
+      return d->rm_flag ? e_qam4[level] : qam16[level];
+    default:
+      return NULL;
+  }
+}
 
 static const value_string robm_vals[] = {
 	{ 0,	"Mode A" },
@@ -301,6 +340,11 @@ proto_register_drm_sdc(int proto _U_)
       FT_UINT8, BASE_HEX, NULL, 0x3e,
       "coder field", HFILL}
      },
+    {&hf_sdc_mps_mode,
+     {"MPEG Surround mode", "drm-sdc.mps_mode",
+      FT_UINT8, BASE_DEC, VALS(mps_mode_vals), 0x38,
+      "MPEG Surround mode (first 3 bits of the coder field)", HFILL}
+     },
     {&hf_sdc_codec_config,
      {"codec specific config", "drm-sdc.codec_config",
       FT_BYTES, BASE_NONE, NULL, 0,
@@ -313,18 +357,13 @@ proto_register_drm_sdc(int proto _U_)
      },
     {&hf_sdc_prot_a,
      {"Protection (part A)", "drm-sdc.prot_a",
-      FT_UINT8, BASE_DEC, VALS(fac_protection_vals), 0x0c,
+      FT_UINT8, BASE_DEC, NULL, 0x0c,
       "protection level for part A", HFILL}
      },
     {&hf_sdc_prot_b,
      {"Protection (part B)", "drm-sdc.prot_b",
-      FT_UINT8, BASE_DEC, VALS(fac_protection_vals), 0x03,
+      FT_UINT8, BASE_DEC, NULL, 0x03,
       "protection level for part B", HFILL}
-     },
-    {&hf_sdc_prot_hier,
-     {"Protection (hierarchical)", "drm-sdc.prot_hier",
-      FT_UINT24, BASE_DEC, NULL, 0xc00000,
-      "protection level for the hierarchical frame", HFILL}
      },
     {&hf_sdc_data_len_a,
      {"data length for part A", "drm-sdc.data_len_a",
@@ -335,11 +374,6 @@ proto_register_drm_sdc(int proto _U_)
      {"data length for part B", "drm-sdc.data_len_b",
       FT_UINT24, BASE_DEC, NULL, 0xfff,
       "data length for part B", HFILL}
-     },
-    {&hf_sdc_data_len_hier,
-     {"data length for hierarchical", "drm-sdc.data_len_hier",
-      FT_UINT24, BASE_DEC, NULL, 0xfff,
-      "data length for the hierarchical frame", HFILL}
      },
     {&hf_sdc_packet_flag,
      {"Packet mode indicator", "drm-sdc.packet_flag",
@@ -377,14 +411,19 @@ proto_register_drm_sdc(int proto _U_)
       "packet length", HFILL}
      },
     {&hf_sdc_ca_data,
-     {"CA data", "drm-sdc.ca_data",
+     {"CA system specific information", "drm-sdc.ca_data",
       FT_BYTES, BASE_NONE, NULL, 0,
-      "CA data", HFILL}
+      "CA system specific information", HFILL}
      },
-    {&hf_sdc_ca_id,
-     {"CA System id", "drm-sdc.ca_id",
-      FT_UINT8, BASE_DEC, NULL, 0,
-      "CA System id", HFILL}
+    {&hf_sdc_audio_ca_flag,
+     {"Audio CA", "drm-sdc.audio_ca",
+      FT_BOOLEAN, 8, NULL, 0x02,
+      "The CA parameters refer to an audio stream", HFILL}
+     },
+    {&hf_sdc_data_ca_flag,
+     {"Data CA", "drm-sdc.data_ca",
+      FT_BOOLEAN, 8, NULL, 0x01,
+      "The CA parameters refer to a data stream or sub-stream", HFILL}
      },
     {&hf_sdc_region_id,
      {"region id", "drm-sdc.region_id",
@@ -653,10 +692,18 @@ dissect_sdc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
     proto_item_set_hidden(ci);
     offset++;
     next_tvb = tvb_new_subset_length(tvb, offset, body + 1);
-    if (!dissector_try_uint_with_data(sdc_dissector_table, type, next_tvb, pinfo, sdc_tree, true, &ctx)) {
-      proto_tree_add_protocol_format(sdc_tree, proto_drm_sdc, tvb, offset, body + 1,
-          "Type %u", type);
+    /* Each entity has its own length: one too short for its dissector must
+     * not hide the entities after it, nor the CRC. */
+    TRY {
+      if (!dissector_try_uint_with_data(sdc_dissector_table, type, next_tvb, pinfo, sdc_tree, true, &ctx)) {
+        proto_tree_add_protocol_format(sdc_tree, proto_drm_sdc, tvb, offset, body + 1,
+            "Type %u", type);
+      }
     }
+    CATCH_NONFATAL_ERRORS {
+      show_exception(next_tvb, pinfo, sdc_tree, EXCEPT_CODE, GET_MESSAGE);
+    }
+    ENDTRY;
     offset += body + 1;
   }
 
@@ -678,19 +725,27 @@ and optionally, dependent upon the number of streams in the multiplex:
 - stream description for stream 1 24 bits.
 - stream description for stream 2 24 bits.
 - stream description for stream 3 24 bits.
-The stream description for stream 0 depends on whether the MSC mode field of the FAC indicates that the hierarchical
-frame is present or not.
-If the hierarchical frame is not present then the stream description is as follows:
+Each stream description is:
 - data length for part A 12 bits.
 - data length for part B 12 bits.
-If the hierarchical frame is present then the stream description is as follows:
-- protection level for hierarchical 2 bits.
-- rfu 10 bits.
-- data length for hierarchical 12 bits.
-The stream descriptions for streams 1, 2 and 3, when present, are as follows:
-- data length for part A 12 bits.
-- data length for part B 12 bits.
+(ES 201 980 V4 no longer has hierarchical modulation, so stream 0 has no
+special layout.)
 */
+
+/* A protection level, with its code rate when the FAC of this
+ * configuration has said which constellation the MSC uses. */
+static void
+add_protection(proto_tree *tree, int hf, tvbuff_t *tvb, uint8_t level,
+    const drm_data_t *d, void *data)
+{
+  const char *rate = entity_version(data) ? NULL : msc_code_rate(d, level);
+
+  if (rate != NULL)
+    proto_tree_add_uint_format_value(tree, hf, tvb, 0, 1, tvb_get_uint8(tvb, 0),
+        "%u (code rate %s)", level, rate);
+  else
+    proto_tree_add_item(tree, hf, tvb, 0, 1, ENC_BIG_ENDIAN);
+}
 
 static int
 dissect_type0(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
@@ -700,9 +755,8 @@ dissect_type0(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
   unsigned offset = 0;
   unsigned len = tvb_captured_length(tvb);
   unsigned i, streams;
+  uint8_t prot;
   drm_data_t *drm_data = get_drm_data(pinfo);
-  bool hierarchical = drm_data != NULL && !drm_data->rm_flag &&
-      (drm_data->msc_mode == 1 || drm_data->msc_mode == 2);
 
   if (len == 0)
     return 0;
@@ -711,22 +765,16 @@ dissect_type0(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
       "Type 0: multiplex description for %s configuration with %u streams",
       config_text(data), streams);
   sub_tree = proto_item_add_subtree(ti, ett_type0);
-  proto_tree_add_item(sub_tree, hf_sdc_prot_a, tvb, offset, 1, ENC_BIG_ENDIAN);
-  proto_tree_add_item(sub_tree, hf_sdc_prot_b, tvb, offset, 1, ENC_BIG_ENDIAN);
+  prot = tvb_get_uint8(tvb, offset);
+  add_protection(sub_tree, hf_sdc_prot_a, tvb, (prot >> 2) & 0x03, drm_data, data);
+  add_protection(sub_tree, hf_sdc_prot_b, tvb, prot & 0x03, drm_data, data);
   offset += 1;
   for (i = 0; i < streams; i++) {
     uint32_t n = tvb_get_ntoh24(tvb, offset);
-    if (i == 0 && hierarchical) {
-      proto_tree_add_uint_format(sub_tree, hf_sdc_prot_hier, tvb, offset, 3,
-          n, "hierarchical protection for stream 0: %u", n >> 22);
-      proto_tree_add_uint_format(sub_tree, hf_sdc_data_len_hier, tvb, offset, 3,
-          n, "hierarchical length for stream 0: %u", n & 0xfff);
-    } else {
-      proto_tree_add_uint_format(sub_tree, hf_sdc_data_len_a, tvb, offset, 3,
-          n, "part a length for stream %u: %u", i, n >> 12);
-      proto_tree_add_uint_format(sub_tree, hf_sdc_data_len_b, tvb, offset, 3,
-          n, "part b length for stream %u: %u", i, n & 0xfff);
-    }
+    proto_tree_add_uint_format(sub_tree, hf_sdc_data_len_a, tvb, offset, 3,
+        n, "part a length for stream %u: %u", i, n >> 12);
+    proto_tree_add_uint_format(sub_tree, hf_sdc_data_len_b, tvb, offset, 3,
+        n, "part b length for stream %u: %u", i, n & 0xfff);
     offset += 3;
   }
   return tvb_captured_length(tvb);
@@ -744,6 +792,8 @@ dissect_type1(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U
   return tvb_captured_length(tvb);
 }
 
+/* Short Id 2 bits, Audio CA flag 1 bit, Data CA flag 1 bit,
+ * CA system specific information n bytes */
 static int
 dissect_type2(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void *data)
 {
@@ -751,9 +801,11 @@ dissect_type2(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void *dat
   proto_item *ti;
 
   ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, tvb_captured_length(tvb),
-      "Type 2: conditional access data for %s configuration", config_text(data));
+      "Type 2: conditional access parameters for %s configuration", config_text(data));
   sub_tree = proto_item_add_subtree(ti, ett_type2);
-  proto_tree_add_item(sub_tree, hf_sdc_ca_id, tvb, 0, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_short_id, tvb, 0, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_audio_ca_flag, tvb, 0, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_data_ca_flag, tvb, 0, 1, ENC_BIG_ENDIAN);
   if (tvb_captured_length(tvb) > 1)
     proto_tree_add_item(sub_tree, hf_sdc_ca_data, tvb, 1, -1, ENC_NA);
   return tvb_captured_length(tvb);
@@ -1044,7 +1096,8 @@ dissect_type9(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
   uint8_t n = tvb_get_uint8(tvb, 1);
   uint8_t coding = (n & 0xc0) >> 6;
   uint8_t rate = n & 0x07;
-  const char *rate_str;
+  const char *rate_str, *mode_str;
+  proto_item *ci;
 
   if (get_drm_data(pinfo) == NULL)
     return 0;
@@ -1073,15 +1126,20 @@ dissect_type9(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
   proto_tree_add_item(sub_tree, hf_sdc_short_id, tvb, 0, 1, ENC_BIG_ENDIAN);
   proto_tree_add_item(sub_tree, hf_sdc_stream_id, tvb, 0, 1, ENC_BIG_ENDIAN);
   proto_tree_add_item(sub_tree, hf_sdc_audio_coding, tvb, 1, 1, ENC_BIG_ENDIAN);
-  proto_tree_add_item(sub_tree, hf_sdc_sbr_flag, tvb, 1, 1, ENC_BIG_ENDIAN);
-  proto_tree_add_item(sub_tree, hf_sdc_audio_mode, tvb, 1, 1, ENC_BIG_ENDIAN);
-  /* the sampling rate table depends on the audio coding */
+  ci = proto_tree_add_item(sub_tree, hf_sdc_sbr_flag, tvb, 1, 1, ENC_BIG_ENDIAN);
+  if (coding == 3)
+    proto_item_append_text(ci, " (rfa for xHE-AAC)");
+  /* the audio mode and sampling rate tables depend on the audio coding */
+  mode_str = try_val_to_str((n & 0x18) >> 3, coding == 3 ? xhe_audio_mode_vals : audio_mode_vals);
+  proto_tree_add_uint_format_value(sub_tree, hf_sdc_audio_mode, tvb, 1, 1, n,
+      "%s (%u)", mode_str ? mode_str : "reserved", (n & 0x18) >> 3);
   rate_str = try_val_to_str(rate, coding == 3 ? xhe_sample_rate_vals : sample_rate_vals);
   proto_tree_add_uint_format_value(sub_tree, hf_sdc_audio_sample_rate, tvb, 1, 1, n,
       "%s (%u)", rate_str ? rate_str : "reserved", rate);
   proto_tree_add_item(sub_tree, hf_sdc_text_flag, tvb, 2, 1, ENC_BIG_ENDIAN);
   proto_tree_add_item(sub_tree, hf_sdc_enhancement_flag, tvb, 2, 1, ENC_BIG_ENDIAN);
   proto_tree_add_item(sub_tree, hf_sdc_coder_field, tvb, 2, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item(sub_tree, hf_sdc_mps_mode, tvb, 2, 1, ENC_BIG_ENDIAN);
   if (tvb_captured_length(tvb) > 3)
     proto_tree_add_item(sub_tree, hf_sdc_codec_config, tvb, 3, -1, ENC_NA);
   return tvb_captured_length(tvb);
@@ -1101,6 +1159,8 @@ dissect_type9(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
  - rfu 1 bit
  This is not a FAC block (no identity, no service parameters, no CRC), so
  it is decoded here, and it does not change the current multiplex state.
+ When the transmission is discontinued at a reconfiguration, the entity is
+ sent with length 0 and the first 4 body bits 0 (ES 201 980 clause 6.4.3.11).
 */
 static int
 dissect_type10(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void *data)
@@ -1109,6 +1169,11 @@ dissect_type10(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void *da
   proto_item *ti;
   uint64_t rm;
 
+  if (tvb_captured_length(tvb) == 1 && (tvb_get_uint8(tvb, 0) & 0x0f) == 0) {
+    proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, 1,
+        "Type 10: transmission is discontinued at the reconfiguration");
+    return 1;
+  }
   ti = proto_tree_add_protocol_format(tree, proto_drm_sdc, tvb, 0, tvb_captured_length(tvb),
       "Type 10: FAC channel parameters for %s configuration", config_text(data));
   sub_tree = proto_item_add_subtree(ti, ett_type10);
@@ -1149,13 +1214,12 @@ code meaning
 FM2 (76,0 MHz to 90,0 MHz) frequency:
 code meaning
 0 to 140: FM frequencies 76,0 MHz to 90,0 MHz (100 kHz step)
-DAB frequency:
+DAB frequency (ES 201 980 V4.2.1 table 22a):
 code meaning
-0 to 11: DAB channels 2A to 4D (Band I)
 64 to 95: DAB channels 5A to 12D (Band III)
 96 to 101: DAB channels 13A to 13F (Band III +)
-128 to 140: DAB channels (L-Band, European grid)
-160 to 182: DAB channels (L-Band, Canadian grid)
+Earlier versions also defined Band I (0 to 11) and L-Band codes (128 to
+140, 160 to 182); V4 does not, so those are shown as reserved.
 */
 
 static int
@@ -1268,7 +1332,7 @@ dissect_type11(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void *da
           unsigned channel = (f / 4) + 2;
           unsigned sub_channel = (f % 4) + 'A';
           proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, flen,
-              "Band I channel %u%c", channel, sub_channel);
+              "reserved (former Band I channel %u%c)", channel, sub_channel);
         } else if (64 <= f && f <= 95) {
           unsigned channel = (f / 4) - 11;
           unsigned sub_channel = (f % 4) + 'A';
@@ -1283,15 +1347,15 @@ dissect_type11(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void *da
           unsigned channel = f - 128;
           double m = 1452.96 + 1.712 * ((double)channel);
           proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, flen,
-              "European L-Band channel L%c, %.3f MHz", channel + 'A', m);
+              "reserved (former European L-Band channel L%c, %.3f MHz)", channel + 'A', m);
         } else if (160 <= f && f <= 182) {
           unsigned channel = f - 159;
           double m = 1451.072 + 1.744 * ((double)channel);
           proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, flen,
-              "Canadian L-Band channel %u, %.3f MHz", channel, m);
+              "reserved (former Canadian L-Band channel %u, %.3f MHz)", channel, m);
         } else {
           proto_tree_add_protocol_format(sub_tree, proto_drm_sdc, tvb, offset, flen,
-              "unknown channel %u", f);
+              "reserved channel code %u", f);
         }
         break;
       default:

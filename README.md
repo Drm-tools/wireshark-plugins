@@ -167,9 +167,34 @@ with Wireshark 4.7.3 on Manjaro (built with GNU Make rather than Ninja).
   state; stream descriptions are reset on reconfiguration; mode E FAC frame
   numbers and labels; a truncated tag item no longer stops the DRM decode;
   the MOT plugin loads cleanly without `drm-di`.
+- 2026: ETSI conformance fixes: the mode E FAC CRC is read from bits
+  108-115, before the 4 alignment bits (TS 102 820 clause 5.1.3); RSCI GPS
+  minutes always add to the signed degrees (TS 102 349 `rgps`); a
+  zero-length SDC type 10 entity, or any entity too short for its layout,
+  no longer hides the rest of the SDC block; SDC type 2 shows Short Id and
+  CA flags; type 9 sampling rate and audio mode tables follow ES 201 980
+  V4.2.1 (xHE-AAC 9.6 and 12 kHz, MPEG Surround mode); protection levels
+  show the code rate for the current constellation, mode E included;
+  hierarchical modulation, DAB Band I and L-band codes are shown as
+  reserved, as in V4; FAC service descriptor 30 and application ids follow
+  ES 201 980 V4 and TS 101 968 V1.4.1.
+
 ## Disclaimer
 
 Layers above the MSC (such as MOT), the reconfiguration process and the time conversion have not been verified. Nothing tested with Mode-E.
+
+## Upgrading from 1.1.0
+
+The ETSI conformance fixes change a few display filter fields:
+
+- `drm-sdc.ca_id` is gone (it showed the entity type byte, not a CA
+  system id). SDC type 2 now has `drm-sdc.short_id`, `drm-sdc.audio_ca`,
+  `drm-sdc.data_ca` and `drm-sdc.ca_data`.
+- `drm-sdc.prot_hier` and `drm-sdc.data_len_hier` are gone: ES 201 980 V4
+  has no hierarchical modulation.
+- New: `drm-fac.alignment` (mode E) and `drm-sdc.mps_mode`.
+- `drm-di.rgps.lat` and `drm-di.rgps.long` change value for southern and
+  western positions (now per TS 102 349).
 
 ## Upgrading from 1.0.0
 

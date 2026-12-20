@@ -46,9 +46,11 @@ static int hf_fac_frame_number = -1;
 static int hf_fac_afs_index_valid = -1;
 static int hf_fac_crc = -1;
 static int hf_fac_crc_ok = -1;
+static int hf_fac_alignment = -1;
 
 static expert_field ei_fac_bad_crc = EI_INIT;
 static expert_field ei_fac_bad_length = EI_INIT;
+static expert_field ei_fac_alignment = EI_INIT;
 
 /* Initialize the subtree pointers */
 static int ett_fac = -1;
@@ -83,10 +85,11 @@ static const value_string depth_e_vals[] = {
 	{ 0,	NULL }
 };
 
+/* ES 201 980 V4: hierarchical modulation (01, 10 in V3) is no longer defined */
 static const value_string msc_mode_vals[] = {
-	{ 0,	"64-QAM, no hierarchical" },
-	{ 1,	"64-QAM, hierarchical on I" },
-	{ 2,	"64-QAM, hierarchical on I&Q" },
+	{ 0,	"64-QAM" },
+	{ 1,	"reserved (V3: 64-QAM, hierarchical on I)" },
+	{ 2,	"reserved (V3: 64-QAM, hierarchical on I&Q)" },
 	{ 3,	"16-QAM" },
 	{ 0,	NULL }
 };
@@ -196,14 +199,20 @@ static const value_string prog_type_vals[] = {
 	{ 27, "Oldies Music" },
 	{ 28, "Folk Music" },
 	{ 29, "Documentary" },
-	{ 30, "Not used" },
+	{ 30, "Warning/Alarm announcement active" },
 	{ 31, "Not used - skip indicator" },
 	{ 0,	NULL }
 };
 
+/* ETSI TS 101 968 V1.4.1 table 1 */
 static const range_string app_id_rvals[] = {
-	{ 0, 0, "Application Signalled in SDC" },
-	{ 1, 30, "reserved for future definition" },
+	{ 0, 0, "Application only signalled in SDC" },
+	{ 1, 1, "Electronic Programme Guide" },
+	{ 2, 2, "Journaline" },
+	{ 3, 3, "TMC" },
+	{ 4, 4, "SlideShow" },
+	{ 5, 29, "reserved for future definition" },
+	{ 30, 30, "Warning/Alarm indicator (application only signalled in SDC)" },
 	{ 31, 31, "Not used - skip indicator" },
 	{ 0, 0, NULL }
 };
@@ -234,10 +243,13 @@ polynomial G8(x) = x8 + x4 + x3 + x2 + 1. See annex D.
    - Service descriptor 5 bits
    - Data CA indication 1 bit
    - Rfa 6 bits
-   mode E only: 4 alignment bits
    CRC 8 bits
+   mode E only: alignment 4 bits, set to 0
 
-The fac_ tag is therefore 9 bytes for modes A-D and 15 bytes for mode E.
+The fac_ tag is therefore 9 bytes for modes A-D and 15 bytes for mode E
+(TS 102 820 clause 5.1.3, TS 102 349 fac_). In mode E the CRC sits in bits
+108-115, before the alignment, and is calculated over the 108 parameter bits
+followed by 4 zero bits that are not transmitted (ES 201 980 clause 6.3.5).
 Before the RM flag was defined, spectrum occupancy was 4 bits wide; for
 modes A-D its top bit was always 0, so both readings agree.
 */
@@ -379,6 +391,11 @@ proto_register_drm_fac(int proto _U_)
      {"CRC OK", "drm-fac.crc_ok",
       FT_BOOLEAN, BASE_NONE, NULL, 0,
       "CRC OK", HFILL}
+     },
+    {&hf_fac_alignment,
+     {"Alignment", "drm-fac.alignment",
+      FT_UINT8, BASE_HEX, NULL, 0,
+      "Alignment bits after the CRC (robustness mode E), set to 0", HFILL}
      }
   };
 
@@ -387,7 +404,10 @@ proto_register_drm_fac(int proto _U_)
       { "drm-fac.bad_crc", PI_CHECKSUM, PI_WARN, "Bad FAC CRC", EXPFILL }},
     { &ei_fac_bad_length,
       { "drm-fac.bad_length", PI_MALFORMED, PI_ERROR,
-        "FAC has the wrong length for its RM flag", EXPFILL }}
+        "FAC has the wrong length for its RM flag", EXPFILL }},
+    { &ei_fac_alignment,
+      { "drm-fac.alignment.nonzero", PI_PROTOCOL, PI_WARN,
+        "Alignment bits are not 0", EXPFILL }}
   };
 
   /* Setup protocol subtree array */
@@ -431,6 +451,8 @@ dissect_fac(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
   unsigned len = tvb_captured_length(tvb);
   const uint8_t *crc_buf;
   bool crc_ok;
+  uint8_t crc_rx;
+  unsigned crc_bit;
   bool rm, toggle;
   unsigned expected, frame_no;
   uint8_t b0, b1, b2, identity;
@@ -462,10 +484,23 @@ dissect_fac(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
   toggle = (b2 & 0x20) != 0;
 
   /* A corrupt FAC must not change how the rest of the capture decodes. */
-  crc_buf = tvb_memdup(pinfo->pool, tvb, 0, len);
-  crc_ok = crc_drm((const char *)crc_buf, len, 8, 0x11d, 1) == 0x3b;
+  if (rm && len == FAC_LEN_E) {
+    /* The CRC covers the 108 parameter bits plus 4 zero bits that are
+     * not transmitted; the transmitted CRC follows the parameters in bits
+     * 108-115, and the alignment bits 116-119 come after it. */
+    uint8_t *buf = (uint8_t *)tvb_memdup(pinfo->pool, tvb, 0, 14);
+    buf[13] &= 0xf0;
+    crc_rx = (uint8_t)(((tvb_get_uint8(tvb, 13) & 0x0f) << 4) | (tvb_get_uint8(tvb, 14) >> 4));
+    crc_ok = crc_drm((const char *)buf, 14, 8, 0x11d, 1) == crc_rx;
+    crc_bit = 108;
+  } else {
+    crc_buf = tvb_memdup(pinfo->pool, tvb, 0, len);
+    crc_ok = crc_drm((const char *)crc_buf, len, 8, 0x11d, 1) == 0x3b;
+    crc_bit = (len - 1) * 8;
+  }
 
   if (drm_data != NULL && crc_ok && len == expected) {
+    drm_data->fac_seen = true;
     uint8_t recon = (uint8_t)(((b1 & 0x01) << 2) | (b2 >> 6));
     /* A reconfiguration index counting down to 0 means the next
      * configuration is now in force: what the SDC said about the old
@@ -519,12 +554,18 @@ dissect_fac(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
   if (rm && len >= FAC_LEN_E)
     dissect_fac_service(tvb, fac_tree, 64, 2);
 
-  ci = proto_tree_add_item(fac_tree, hf_fac_crc, tvb, len - 1, 1, ENC_BIG_ENDIAN);
+  ci = proto_tree_add_bits_item(fac_tree, hf_fac_crc, tvb, crc_bit, 8, ENC_BIG_ENDIAN);
   proto_item_append_text(ci, crc_ok ? " (Ok)" : " (bad)");
   if (!crc_ok)
     expert_add_info(pinfo, ci, &ei_fac_bad_crc);
-  ci = proto_tree_add_boolean(fac_tree, hf_fac_crc_ok, tvb, len - 1, 1, crc_ok);
+  ci = proto_tree_add_boolean(fac_tree, hf_fac_crc_ok, tvb, crc_bit / 8, 1, crc_ok);
   proto_item_set_generated(ci);
+  if (rm && len == FAC_LEN_E) {
+    uint64_t align;
+    ci = proto_tree_add_bits_ret_val(fac_tree, hf_fac_alignment, tvb, 116, 4, &align, ENC_BIG_ENDIAN);
+    if (align != 0)
+      expert_add_info(pinfo, ci, &ei_fac_alignment);
+  }
 
   return tvb_captured_length(tvb);
 }

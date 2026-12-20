@@ -42,6 +42,7 @@ typedef struct _stream_t {
 typedef struct _drm_data_t {
   uint16_t maj, min;
   uint8_t robm;
+  bool fac_seen;              /* a good FAC has set the fields below */
   bool rm_flag;               /* FAC RM flag: robustness mode E */
   int spectral_occupancy;
   int interleaver_depth;

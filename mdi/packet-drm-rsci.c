@@ -172,7 +172,9 @@ dissect_time(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void *data
 }
 
 /* Latitude or longitude: degrees int16, minutes uint8, 1/65536 minutes uint16.
- * The sign of the degrees applies to the minutes too. */
+ * TS 102 349 rgps: the value is DD + (M + mm/65536)/60 whatever the sign;
+ * only DD is signed, so the minutes always add (its example: FFD1_04_3F92
+ * is -47 deg + 4.24832' = 46 deg 55.75168' S). */
 static double
 rgps_degrees(tvbuff_t *tvb, unsigned offset, bool *available)
 {
@@ -182,7 +184,7 @@ rgps_degrees(tvbuff_t *tvb, unsigned offset, bool *available)
   double minutes = ((double)min + ((double)frac) / 65536.0) / 60.0;
 
   *available = !(tvb_get_ntohs(tvb, offset) == 0xffff && min == 0xff && frac == 0xffff);
-  return deg < 0 ? (double)deg - minutes : (double)deg + minutes;
+  return (double)deg + minutes;
 }
 
 /*
