@@ -26,7 +26,8 @@ Usage: gen_captures.py OUTDIR
   rsci_short.pcap  the same with short interleaving: no delay
   rscimisc.pcap    RSCI revision 6.0 (newer than supported), rgps with only
                    the longitude not available, rdbv of odd length;
-                   RSCI revision 4.0 (TS 102 349 V3.1.1) with an HVXC rafs
+                   RSCI revision 4.0 (TS 102 349 V3.1.1) with an HVXC rafs;
+                   RSCI revisions 3.2 and 3.1 (older than 4.0)
 """
 import struct, sys, os
 
@@ -231,7 +232,7 @@ def normal():
     rdbv = b''.join(struct.pack('>bB', i, f) for i, f in [(-11, 128), (20, 64), (30, 0)])
     rpil = bytes([2, 3, 0, 0]) + bytes([2, 5]) + struct.pack('>h', -3) + struct.pack('>hhhh', -16384, 8192, 100, -100) \
         + bytes([1, 9]) + struct.pack('>h', 2) + struct.pack('>hh', 1, -1)
-    r = ptr('RSCI') + tag('dlfc', struct.pack('>I', 99)) + tag('rgps', gps) + tag('rdbv', rdbv) \
+    r = ptr('RSCI', 5, 0) + tag('dlfc', struct.pack('>I', 99)) + tag('rgps', gps) + tag('rdbv', rdbv) \
         + tag('rmer', struct.pack('>bB', 15, 128)) + tag('rwmf', struct.pack('>bB', -2, 64)) \
         + tag('rbp0', struct.pack('>HH', 300, 5000)) + tag('rpil', rpil) \
         + tag('rdel', bytes([90]) + struct.pack('>BB', 2, 128)) \
@@ -395,7 +396,9 @@ def rscimisc():
     return [af(ptr('RSCI', 6, 0) + tag('dlfc', b'\0\0\0\1') + tag('rpro', b'A'), 1),
             af(ptr('RSCI', 5, 0) + tag('dlfc', b'\0\0\0\2') + tag('rgps', gps), 2),
             af(ptr('RSCI', 5, 0) + tag('dlfc', b'\0\0\0\3') + tag('rdbv', bytes([0x10, 0x80, 0x11])), 3),
-            af(ptr('RSCI', 4, 0) + tag('dlfc', b'\0\0\0\4') + tag('rafs', bytes([20, 0xe0, 0, 0, 0, 0])), 4)]
+            af(ptr('RSCI', 4, 0) + tag('dlfc', b'\0\0\0\4') + tag('rafs', bytes([20, 0xe0, 0, 0, 0, 0])), 4),
+            af(ptr('RSCI', 3, 2) + tag('dlfc', b'\0\0\0\5') + tag('rpro', b'A'), 5),
+            af(ptr('RSCI', 3, 1) + tag('dlfc', b'\0\0\0\6') + tag('rpro', b'A'), 6)]
 
 if __name__ == '__main__':
     out = sys.argv[1]

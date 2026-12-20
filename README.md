@@ -188,6 +188,9 @@ with Wireshark 4.7.3 on Manjaro (built with GNU Make rather than Ninja).
 - 2026: RSCI revision 4.x streams (TS 102 349 V3.1.1) get a warning: they
   are decoded as revision 5.0, whose `rafs` reads 17 or more audio units as
   "partly unknown", while 4.x uses 20 and 40 for CELP and HVXC.
+- 2026: RSCI revisions older than 4.0 get a warning too (`drm-di.rsci_old`):
+  tag items have changed since, and before 3.2 the `rgps` position rule was
+  different.
 
 ## Disclaimer
 
