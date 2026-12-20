@@ -28,7 +28,14 @@ UDP → DCP-PFT → DCP-AF → DCP-TPL → DRM-DI → FAC / SDC / MSC → packet
 
 The MOT plugin attaches heuristically to the `drm-packet-mode` table exposed
 by the DRM packet mode dissector, and only claims data units that are MOT
-data groups with a good CRC.
+data groups with a good CRC. It therefore needs the `drm-di` plugin; on its
+own it loads but does nothing.
+
+What the FAC and SDC signal (robustness mode, MSC mode, which streams are
+audio or packet mode, packet lengths) is remembered per conversation and
+used to decode later frames. Only FAC and SDC blocks with a good CRC change
+it, and the stream descriptions are dropped when the FAC reconfiguration
+index counts down to 0 or the SDC multiplex description (type 0) changes.
 
 Other dissectors can hook into the MSC through the heuristic lists
 `drm-msc` (any stream), `drm-msc.audio`, `drm-msc.text` and `drm-msc.data`.
@@ -102,6 +109,11 @@ cmake --build . --config Release
 Then copy the resulting `drm-di.dll` and `mot.dll` into the `plugins\epan`
 directory of your Wireshark installation (or use `cmake --install`).
 
+The Windows build is not covered by CI. The regular Wireshark installer
+does not include the development headers and libraries, so `CMAKE_PREFIX_PATH`
+has to point at a Wireshark build or development installation of the same
+version.
+
 ## Verifying it works
 
 1. Open Wireshark and check Help → About Wireshark → Plugins: `drm-di` and
@@ -123,7 +135,8 @@ packaged tshark, and uploads `drm-di.so` and `mot.so` as artifacts.
 `tests/gen_captures.py` writes a set of synthetic DRM captures (MDI with
 FAC, SDC, audio and a packet mode stream carrying MOT, an RSCI frame, a
 robustness mode E frame, and some deliberately hostile packet mode
-streams). `tests/check.sh` generates them and runs `tshark` over each,
+streams, FAC/SDC blocks with bad CRCs, a reconfiguration, and a truncated
+tag item). `tests/check.sh` generates them and runs `tshark` over each,
 one pass and two, with the installed plugins:
 
 ```sh
@@ -150,7 +163,10 @@ with Wireshark 4.7.3 on Manjaro (built with GNU Make rather than Ninja).
   field layouts brought in line with ES 201 980 V4 (RM flag, robustness
   mode E, xHE-AAC), TS 102 349 (RSCI) and TS 102 820 (MDI timestamp), a
   real heuristic for MOT, and the regression captures in `tests/`.
-
+- 2026: FAC and SDC blocks with a bad CRC no longer change the multiplex
+  state; stream descriptions are reset on reconfiguration; mode E FAC frame
+  numbers and labels; a truncated tag item no longer stops the DRM decode;
+  the MOT plugin loads cleanly without `drm-di`.
 ## Disclaimer
 
 Layers above the MSC (such as MOT), the reconfiguration process and the time conversion have not been verified. Nothing tested with Mode-E.
