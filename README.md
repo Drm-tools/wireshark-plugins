@@ -196,6 +196,8 @@ with Wireshark 4.7.3 on Manjaro (built with GNU Make rather than Ninja).
 
 Layers above the MSC (such as MOT), the reconfiguration process and the time conversion have not been verified. Nothing tested with Mode-E.
 
+The code reflects the latest ETSI as of writing. Older (and of course newer) versions are not covered.
+
 ## Upgrading from 1.1.0
 
 The ETSI conformance fixes change a few display filter fields:
