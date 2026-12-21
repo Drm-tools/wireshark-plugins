@@ -13,6 +13,12 @@
  *
  * Hooks as a heuristic dissector onto the "drm-packet-mode" table provided
  * by the DRM packet mode dissector (mdi/packet-drm-packet-mode.c).
+ *
+ * MOT objects are reassembled from their segments (header, body and
+ * directory each on their own), and offered to "Follow MOT Stream" by
+ * transport id: the header (data group type 3, or the object's entry in
+ * the MOT directory) is one side of the stream, the body (or directory)
+ * the other. Repeats of the same object in the carousel are shown once.
  */
 
 #define WS_BUILD_DLL
@@ -20,8 +26,15 @@
 #include <wsutil/plugins.h>
 #include <epan/packet.h>
 #include <epan/expert.h>
+#include <epan/reassemble.h>
+#include <epan/conversation.h>
+#include <epan/proto_data.h>
+#include <epan/tap.h>
+#include <epan/follow.h>
+#include <stdio.h>
 #include <string.h>
 #include "drm-compat.h"
+#include "drm-data.h"
 #include "crcdrm.h"
 
 #ifndef VERSION
@@ -46,6 +59,11 @@ static int ett_mot = -1;
 static int ett_mot_dg = -1;
 static int ett_mot_session = -1;
 static int ett_mot_dir = -1;
+static int ett_mot_header = -1;
+static int ett_mot_param = -1;
+static int ett_mot_dir_entry = -1;
+static int ett_mot_segment = -1;
+static int ett_mot_segments = -1;
 
 static int hf_ext_flag = -1;
 static int hf_crc_flag = -1;
@@ -73,8 +91,92 @@ static int hf_dir_segsize = -1;
 static int hf_dir_ext_len = -1;
 static int hf_seg_rep = -1;
 static int hf_seg_size = -1;
+static int hf_tid = -1;
+static int hf_body = -1;
+static int hf_compressed_dir = -1;
+static int hf_dir_entry_tid = -1;
+static int hf_hdr_body_size = -1;
+static int hf_hdr_header_size = -1;
+static int hf_hdr_content_type = -1;
+static int hf_hdr_content_subtype = -1;
+static int hf_param_pli = -1;
+static int hf_param_id = -1;
+static int hf_param_len = -1;
+static int hf_param_data = -1;
+static int hf_content_name_charset = -1;
+static int hf_content_name = -1;
+static int hf_from_directory = -1;
+
+static int hf_mot_segments = -1;
+static int hf_mot_segment = -1;
+static int hf_mot_segment_overlap = -1;
+static int hf_mot_segment_overlap_conflicts = -1;
+static int hf_mot_segment_multiple_tails = -1;
+static int hf_mot_segment_too_long_segment = -1;
+static int hf_mot_segment_error = -1;
+static int hf_mot_segment_count = -1;
+static int hf_mot_reassembled_in = -1;
+static int hf_mot_reassembled_length = -1;
+static int hf_mot_reassembled_data = -1;
 
 static expert_field ei_mot_bad_length = EI_INIT;
+static expert_field ei_mot_short = EI_INIT;
+
+static int mot_follow_tap = -1;
+static reassembly_table mot_reassembly_table;
+
+static const fragment_items mot_frag_items = {
+  &ett_mot_segment,
+  &ett_mot_segments,
+  &hf_mot_segments,
+  &hf_mot_segment,
+  &hf_mot_segment_overlap,
+  &hf_mot_segment_overlap_conflicts,
+  &hf_mot_segment_multiple_tails,
+  &hf_mot_segment_too_long_segment,
+  &hf_mot_segment_error,
+  &hf_mot_segment_count,
+  &hf_mot_reassembled_in,
+  &hf_mot_reassembled_length,
+  &hf_mot_reassembled_data,
+  "MOT segments"
+};
+
+/* EN 301 234 clause 6.2.1 / TS 101 756 table 17 */
+static const value_string content_type_vals[] = {
+	{ 0,	"General Data" },
+	{ 1,	"Text" },
+	{ 2,	"Image" },
+	{ 3,	"Audio" },
+	{ 4,	"Video" },
+	{ 5,	"MOT transport" },
+	{ 6,	"System" },
+	{ 7,	"Application" },
+	{ 0,	NULL }
+};
+
+/* TS 101 756 table 1 (character set of the ContentName) */
+static const value_string charset_vals[] = {
+	{ 0,	"Complete EBU Latin based repertoire" },
+	{ 6,	"ISO/IEC 10646, UTF-16 BE (BMP)" },
+	{ 15,	"ISO/IEC 10646, UTF-8" },
+	{ 0,	NULL }
+};
+
+static const value_string pli_vals[] = {
+	{ 0,	"no data field" },
+	{ 1,	"1 byte data field" },
+	{ 2,	"4 byte data field" },
+	{ 3,	"variable length data field" },
+	{ 0,	NULL }
+};
+
+#define MOT_PARAM_CONTENT_NAME 0x0c
+
+static const value_string param_id_vals[] = {
+	{ MOT_PARAM_CONTENT_NAME,	"ContentName" },
+	{ 0,	NULL }
+};
 
 static const value_string dg_type_vals[] = {
 	{ 3,	"MOT header" },
@@ -99,6 +201,139 @@ uint32_t
 plugin_describe(void)
 {
   return WS_PLUGIN_DESC_DISSECTOR;
+}
+
+/* ------------------------------------------------------------------ */
+/* Follow MOT Stream                                                   */
+/*                                                                     */
+/* The "stream" is the transport id. The tap gets one record per       */
+/* reassembled header, body or directory, in the frame that completed  */
+/* it; the header is the client side of the stream, the body or        */
+/* directory the server side.                                          */
+/* ------------------------------------------------------------------ */
+
+typedef enum {
+  MOT_PART_HEADER,
+  MOT_PART_BODY,
+  MOT_PART_DIRECTORY
+} mot_part_t;
+
+typedef struct {
+  unsigned tid;
+  mot_part_t part;
+  const uint8_t *data;
+  unsigned len;
+} mot_follow_data_t;
+
+/* p_add_proto_data() keys; reassembly ids (mot_reasm_id()) are never 0 */
+#define MOT_KEY_FIRST_TID 0
+
+static char *
+mot_follow_index_filter(unsigned stream, unsigned sub_stream _U_)
+{
+  if (stream > 0xffff)
+    return NULL;
+  return ws_strdup_printf("mot.tid == %u", stream);
+}
+
+static char *
+mot_follow_conv_filter(epan_dissect_t *edt _U_, packet_info *pinfo,
+    unsigned *stream, unsigned *sub_stream)
+{
+  /* the transport id of the first MOT data group in the frame */
+  void *p = p_get_proto_data(wmem_file_scope(), pinfo, proto_mot, MOT_KEY_FIRST_TID);
+
+  if (p == NULL)
+    return NULL;
+  *stream = GPOINTER_TO_UINT(p) - 1;
+  /* The GUI copies this into follow_info_t.substream_id, which is how the
+   * tap listener learns the transport id (see mot_follow_wanted()). */
+  if (sub_stream != NULL)
+    *sub_stream = *stream;
+  return mot_follow_index_filter(*stream, 0);
+}
+
+static char *
+mot_follow_address_filter(address *src_addr _U_, address *dst_addr _U_,
+    int src_port _U_, int dst_port _U_)
+{
+  /* MOT streams are only followed by transport id */
+  return NULL;
+}
+
+static char *
+mot_port_to_display(wmem_allocator_t *allocator, unsigned port)
+{
+  /* both "ports" hold the transport id */
+  return wmem_strdup_printf(allocator, "%u", port);
+}
+
+static void
+mot_follow_set_name(address *addr, const char *name)
+{
+  address tmp;
+
+  set_address(&tmp, AT_STRINGZ, (int)strlen(name) + 1, name);
+  copy_address(addr, &tmp);
+}
+
+/* The display filter picks whole frames, and a frame can complete objects
+ * of several transport ids. Only take those of the one followed: the GUI
+ * hands it over as the sub-stream (mot_follow_conv_filter()), TShark only
+ * as the filter (mot_follow_index_filter()). */
+static bool
+mot_follow_wanted(const follow_info_t *follow_info, unsigned tid)
+{
+  unsigned want;
+
+  if (follow_info->substream_id != SUBSTREAM_UNUSED)
+    return follow_info->substream_id == tid;
+  if (follow_info->filter_out_filter != NULL &&
+      sscanf(follow_info->filter_out_filter, "mot.tid == %u", &want) == 1)
+    return want == tid;
+  return true;
+}
+
+static tap_packet_status
+mot_follow_tap_listener(void *tapdata, packet_info *pinfo,
+    epan_dissect_t *edt _U_, const void *data, tap_flags_t flags _U_)
+{
+  follow_info_t *follow_info = (follow_info_t *)tapdata;
+  const mot_follow_data_t *fd = (const mot_follow_data_t *)data;
+  bool is_server = fd->part != MOT_PART_HEADER;
+  follow_record_t *follow_record;
+  GList *cur;
+
+  if (!mot_follow_wanted(follow_info, fd->tid))
+    return TAP_PACKET_DONT_REDRAW;
+
+  if (follow_info->client_ip.type == AT_NONE) {
+    mot_follow_set_name(&follow_info->client_ip, "MOT header");
+    mot_follow_set_name(&follow_info->server_ip,
+        fd->part == MOT_PART_DIRECTORY ? "MOT directory" : "MOT body");
+    follow_info->client_port = fd->tid;
+    follow_info->server_port = fd->tid;
+  }
+
+  /* A carousel sends the same object over and over: show each version
+   * of the header and of the body once. */
+  for (cur = follow_info->payload; cur != NULL; cur = g_list_next(cur)) {
+    follow_record = (follow_record_t *)cur->data;
+    if (follow_record->is_server == is_server && follow_record->data->len == fd->len &&
+        (fd->len == 0 || memcmp(follow_record->data->data, fd->data, fd->len) == 0))
+      return TAP_PACKET_DONT_REDRAW;
+  }
+
+  follow_record = g_new0(follow_record_t, 1);
+  follow_record->is_server = is_server;
+  follow_record->packet_num = pinfo->num;
+  follow_record->abs_ts = pinfo->fd->abs_ts;
+  follow_record->data = g_byte_array_sized_new(fd->len);
+  g_byte_array_append(follow_record->data, fd->data, fd->len);
+
+  follow_info->bytes_written[is_server] += fd->len;
+  follow_info->payload = g_list_prepend(follow_info->payload, follow_record);
+  return TAP_PACKET_DONT_REDRAW;
 }
 
 void
@@ -234,13 +469,135 @@ proto_register_mot(void)
      {"segment size", "mot.segmentation.segsize",
       FT_UINT16, BASE_DEC, NULL, 0x1FFF,
       "segment size", HFILL}
+     },
+    {&hf_tid,
+     {"Transport Id", "mot.tid",
+      FT_UINT16, BASE_DEC_HEX, NULL, 0,
+      "MOT transport id of the object (the stream that Follow MOT Stream follows)", HFILL}
+     },
+    {&hf_body,
+     {"MOT body", "mot.body",
+      FT_BYTES, BASE_NONE, NULL, 0,
+      "reassembled MOT body", HFILL}
+     },
+    {&hf_compressed_dir,
+     {"compressed MOT directory", "mot.dir.compressed",
+      FT_BYTES, BASE_NONE, NULL, 0,
+      "reassembled compressed MOT directory", HFILL}
+     },
+    {&hf_dir_entry_tid,
+     {"Transport Id", "mot.dir.entry.tid",
+      FT_UINT16, BASE_DEC_HEX, NULL, 0,
+      "transport id of an object listed in the directory", HFILL}
+     },
+    {&hf_hdr_body_size,
+     {"Body size", "mot.header.body_size",
+      FT_UINT32, BASE_DEC, NULL, 0xFFFFFFF0,
+      "BodySize", HFILL}
+     },
+    {&hf_hdr_header_size,
+     {"Header size", "mot.header.header_size",
+      FT_UINT24, BASE_DEC, NULL, 0x0FFF80,
+      "HeaderSize", HFILL}
+     },
+    {&hf_hdr_content_type,
+     {"Content type", "mot.header.content_type",
+      FT_UINT16, BASE_DEC, VALS(content_type_vals), 0x7E00,
+      "ContentType", HFILL}
+     },
+    {&hf_hdr_content_subtype,
+     {"Content subtype", "mot.header.content_subtype",
+      FT_UINT16, BASE_DEC, NULL, 0x01FF,
+      "ContentSubType", HFILL}
+     },
+    {&hf_param_pli,
+     {"PLI", "mot.param.pli",
+      FT_UINT8, BASE_DEC, VALS(pli_vals), 0xC0,
+      "parameter length indicator", HFILL}
+     },
+    {&hf_param_id,
+     {"Parameter Id", "mot.param.id",
+      FT_UINT8, BASE_HEX, VALS(param_id_vals), 0x3F,
+      "ParamId", HFILL}
+     },
+    {&hf_param_len,
+     {"Data field length", "mot.param.len",
+      FT_UINT16, BASE_DEC, NULL, 0,
+      "DataFieldLength", HFILL}
+     },
+    {&hf_param_data,
+     {"Data field", "mot.param.data",
+      FT_BYTES, BASE_NONE, NULL, 0,
+      "DataField", HFILL}
+     },
+    {&hf_content_name_charset,
+     {"Character set", "mot.header.content_name.charset",
+      FT_UINT8, BASE_DEC, VALS(charset_vals), 0xF0,
+      "character set indicator of the ContentName", HFILL}
+     },
+    {&hf_content_name,
+     {"Content name", "mot.header.content_name",
+      FT_STRING, BASE_NONE, NULL, 0,
+      "ContentName", HFILL}
+     },
+    {&hf_from_directory,
+     {"Header from the MOT directory", "mot.header.from_directory",
+      FT_FRAMENUM, BASE_NONE, NULL, 0,
+      "the frame that completed the MOT directory this header was taken from", HFILL}
+     },
+    {&hf_mot_segments,
+     {"MOT segments", "mot.segments",
+      FT_NONE, BASE_NONE, NULL, 0, NULL, HFILL}
+     },
+    {&hf_mot_segment,
+     {"MOT segment", "mot.segment",
+      FT_FRAMENUM, BASE_NONE, NULL, 0, NULL, HFILL}
+     },
+    {&hf_mot_segment_overlap,
+     {"Segment overlap", "mot.segment.overlap",
+      FT_BOOLEAN, BASE_NONE, NULL, 0, "Segment overlaps with other segments", HFILL}
+     },
+    {&hf_mot_segment_overlap_conflicts,
+     {"Conflicting data in segment overlap", "mot.segment.overlap.conflicts",
+      FT_BOOLEAN, BASE_NONE, NULL, 0, NULL, HFILL}
+     },
+    {&hf_mot_segment_multiple_tails,
+     {"Multiple last segments", "mot.segment.multiple_tails",
+      FT_BOOLEAN, BASE_NONE, NULL, 0, "Several segments are marked last", HFILL}
+     },
+    {&hf_mot_segment_too_long_segment,
+     {"Segment too long", "mot.segment.too_long_segment",
+      FT_BOOLEAN, BASE_NONE, NULL, 0, "Segment runs past the end of the object", HFILL}
+     },
+    {&hf_mot_segment_error,
+     {"Reassembly error", "mot.segment.error",
+      FT_FRAMENUM, BASE_NONE, NULL, 0, NULL, HFILL}
+     },
+    {&hf_mot_segment_count,
+     {"Segment count", "mot.segment.count",
+      FT_UINT32, BASE_DEC, NULL, 0, NULL, HFILL}
+     },
+    {&hf_mot_reassembled_in,
+     {"Reassembled in", "mot.reassembled.in",
+      FT_FRAMENUM, BASE_NONE, NULL, 0, "The MOT object is complete in this frame", HFILL}
+     },
+    {&hf_mot_reassembled_length,
+     {"Reassembled length", "mot.reassembled.length",
+      FT_UINT32, BASE_DEC, NULL, 0, NULL, HFILL}
+     },
+    {&hf_mot_reassembled_data,
+     {"Reassembled data", "mot.reassembled.data",
+      FT_BYTES, BASE_NONE, NULL, 0, NULL, HFILL}
      }
     };
 
   static ei_register_info ei[] = {
     { &ei_mot_bad_length,
       { "mot.bad_length", PI_MALFORMED, PI_ERROR,
-        "Length field does not fit the data group", EXPFILL }}
+        "Length field does not fit the data group", EXPFILL }},
+    { &ei_mot_short,
+      { "mot.short", PI_PROTOCOL, PI_WARN,
+        "MOT header or directory is shorter than it says", EXPFILL }}
   };
 
   /* Setup protocol subtree array */
@@ -248,7 +605,12 @@ proto_register_mot(void)
     &ett_mot,
     &ett_mot_dg,
     &ett_mot_session,
-    &ett_mot_dir
+    &ett_mot_dir,
+    &ett_mot_header,
+    &ett_mot_param,
+    &ett_mot_dir_entry,
+    &ett_mot_segment,
+    &ett_mot_segments
   };
   expert_module_t *expert_mot;
 
@@ -259,6 +621,15 @@ proto_register_mot(void)
   proto_register_subtree_array(ett, array_length(ett));
   expert_mot = expert_register_protocol(proto_mot);
   expert_register_field_array(expert_mot, ei, array_length(ei));
+
+  /* Keyed by the DCP flow (addresses and ports) and mot_reasm_id(). */
+  reassembly_table_register(&mot_reassembly_table,
+      &addresses_ports_reassembly_table_functions);
+
+  mot_follow_tap = register_tap("mot_follow");
+  register_follow_stream(proto_mot, "mot_follow", mot_follow_conv_filter,
+      mot_follow_index_filter, mot_follow_address_filter, mot_port_to_display,
+      mot_follow_tap_listener, NULL, NULL);
 }
 
 void
@@ -349,53 +720,168 @@ parse_data_group(tvbuff_t *tvb, packet_info *pinfo, mot_dg_t *dg)
   return dg->seg_size == dg->data_len;
 }
 
+/* One header or directory extension parameter (EN 301 234 clause 6.2).
+ * Returns the offset after it, or 0 if it runs past end. *name is set to
+ * the ContentName, if this is one. */
 static unsigned
-dissect_extension_header(tvbuff_t *tvb, proto_tree *tree, unsigned start_offset)
+dissect_param(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
+    unsigned start, unsigned end, const char **name)
 {
-  unsigned offset = start_offset;
-  uint8_t header = tvb_get_uint8(tvb, offset++);
-  uint8_t paramid = header & 0x3f;
-  unsigned datalen = 0;
+  unsigned offset = start;
+  uint8_t pli = tvb_get_uint8(tvb, offset) >> 6;
+  uint8_t param_id = tvb_get_uint8(tvb, offset) & 0x3f;
+  unsigned data_len = 0, len_len = 0;
+  proto_item *ti;
+  proto_tree *ptree;
 
-  switch (header >> 6) {
+  switch (pli) {
     case 0:
-      datalen = 0;
+      data_len = 0;
       break;
     case 1:
-      datalen = 1;
+      data_len = 1;
       break;
     case 2:
-      datalen = 4;
+      data_len = 4;
       break;
     case 3:
-      datalen = tvb_get_uint8(tvb, offset);
-      if (datalen & 0x80) {
-        datalen = tvb_get_ntohs(tvb, offset) & 0x7fff;
-        offset += 2;
-      } else {
-        offset++;
+      if (offset + 2 > end)
+        return 0;
+      data_len = tvb_get_uint8(tvb, offset + 1);
+      len_len = 1;
+      if (data_len & 0x80) {
+        if (offset + 3 > end)
+          return 0;
+        data_len = tvb_get_ntohs(tvb, offset + 1) & 0x7fff;
+        len_len = 2;
       }
       break;
   }
-  offset += datalen;
-  proto_tree_add_protocol_format(tree, proto_mot, tvb, start_offset, offset - start_offset,
-      "parameter 0x%x with %u byte value", paramid, datalen);
-  return offset;
+  if (offset + 1 + len_len + data_len > end)
+    return 0;
+
+  {
+    const char *pname = try_val_to_str(param_id, param_id_vals);
+    ptree = proto_tree_add_subtree_format(tree, tvb, offset, 1 + len_len + data_len,
+        ett_mot_param, &ti, "Parameter 0x%02x%s%s%s, %u byte value", param_id,
+        pname ? " (" : "", pname ? pname : "", pname ? ")" : "", data_len);
+  }
+  proto_tree_add_item(ptree, hf_param_pli, tvb, offset, 1, ENC_BIG_ENDIAN);
+  proto_tree_add_item(ptree, hf_param_id, tvb, offset, 1, ENC_BIG_ENDIAN);
+  offset++;
+  if (len_len > 0) {
+    proto_tree_add_uint(ptree, hf_param_len, tvb, offset, len_len, data_len);
+    offset += len_len;
+  }
+  if (param_id == MOT_PARAM_CONTENT_NAME && data_len >= 1) {
+    uint8_t charset = tvb_get_uint8(tvb, offset) >> 4;
+    unsigned enc;
+    const uint8_t *str = NULL;
+
+    /* EBU Latin is shown as ASCII: they agree on most printable characters */
+    switch (charset) {
+      case 6:
+        enc = ENC_UCS_2 | ENC_BIG_ENDIAN;
+        break;
+      case 15:
+        enc = ENC_UTF_8;
+        break;
+      default:
+        enc = ENC_ASCII;
+        break;
+    }
+    proto_tree_add_item(ptree, hf_content_name_charset, tvb, offset, 1, ENC_BIG_ENDIAN);
+    proto_tree_add_item_ret_string(ptree, hf_content_name, tvb, offset + 1, data_len - 1,
+        enc, pinfo->pool, &str);
+    proto_item_append_text(ti, ": %s", str);
+    if (name != NULL)
+      *name = (const char *)str;
+  } else if (data_len > 0) {
+    proto_tree_add_item(ptree, hf_param_data, tvb, offset, data_len, ENC_NA);
+  }
+  return offset + data_len;
 }
 
-/* Directory header; only segment 0 of a directory starts with it. */
 static void
-dissect_dg6(tvbuff_t *tvb, proto_tree *tree)
+dissect_params(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, proto_item *ti,
+    unsigned offset, unsigned end, const char **name)
 {
+  while (offset < end) {
+    unsigned next = dissect_param(tvb, pinfo, tree, offset, end, name);
+    if (next == 0) {
+      expert_add_info_format(pinfo, ti, &ei_mot_short,
+          "Parameter at offset %u runs past the end of the extension", offset);
+      return;
+    }
+    offset = next;
+  }
+}
+
+/* HeaderSize of the header core at offset (EN 301 234 clause 6.1) */
+static unsigned
+mot_header_size(tvbuff_t *tvb, unsigned offset)
+{
+  return (tvb_get_ntoh24(tvb, offset + 3) >> 7) & 0x1fff;
+}
+
+/* MOT header: header core and header extension. avail is how many bytes
+ * the header may take. Returns the ContentName, or NULL. */
+static const char *
+dissect_mot_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
+    unsigned offset, unsigned avail, const char *title)
+{
+  proto_item *ti;
+  proto_tree *htree;
+  unsigned header_size, len;
+  const char *name = NULL;
+
+  if (avail < 7) {
+    ti = proto_tree_add_subtree(tree, tvb, offset, avail, ett_mot_header, NULL, title);
+    expert_add_info_format(pinfo, ti, &ei_mot_short,
+        "Only %u bytes, a MOT header core takes 7", avail);
+    return NULL;
+  }
+  header_size = mot_header_size(tvb, offset);
+  len = header_size;
+  if (len < 7 || len > avail)
+    len = avail;
+  htree = proto_tree_add_subtree(tree, tvb, offset, len, ett_mot_header, &ti, title);
+  proto_tree_add_item(htree, hf_hdr_body_size, tvb, offset, 4, ENC_BIG_ENDIAN);
+  proto_tree_add_item(htree, hf_hdr_header_size, tvb, offset + 3, 3, ENC_BIG_ENDIAN);
+  proto_tree_add_item(htree, hf_hdr_content_type, tvb, offset + 5, 2, ENC_BIG_ENDIAN);
+  proto_tree_add_item(htree, hf_hdr_content_subtype, tvb, offset + 5, 2, ENC_BIG_ENDIAN);
+  if (header_size < 7 || header_size > avail)
+    expert_add_info_format(pinfo, ti, &ei_mot_short,
+        "HeaderSize is %u, but %u bytes are there", header_size, avail);
+  dissect_params(tvb, pinfo, htree, ti, offset + 7, offset + len, &name);
+  if (name != NULL)
+    proto_item_append_text(ti, ", %s", name);
+  return name;
+}
+
+/* MOT directory (EN 301 234 clause 7.2.2). Without the whole directory
+ * (segment 0 of a directory not yet reassembled) only its header is shown. */
+static void
+dissect_directory(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bool complete)
+{
+  unsigned len = tvb_captured_length(tvb);
   unsigned offset = 0;
-  unsigned ext_len, end;
+  unsigned ext_len, end, objects, i;
+  proto_item *ti;
   proto_tree *dir_tree;
 
-  dir_tree = proto_tree_add_subtree(tree, tvb, 0, -1, ett_mot_dir, NULL, "MOT Directory");
+  dir_tree = proto_tree_add_subtree(tree, tvb, 0, -1, ett_mot_dir, &ti, "MOT Directory");
+  if (len < 13) {
+    if (complete)
+      expert_add_info_format(pinfo, ti, &ei_mot_short,
+          "Only %u bytes, the directory header takes 13", len);
+    return;
+  }
   proto_tree_add_item(dir_tree, hf_dir_cf, tvb, offset, 1, ENC_BIG_ENDIAN);
   proto_tree_add_item(dir_tree, hf_dir_size, tvb, offset, 4, ENC_BIG_ENDIAN);
   offset += 4;
   proto_tree_add_item(dir_tree, hf_dir_no_objects, tvb, offset, 2, ENC_BIG_ENDIAN);
+  objects = tvb_get_ntohs(tvb, offset);
   offset += 2;
   proto_tree_add_item(dir_tree, hf_dir_period, tvb, offset, 3, ENC_BIG_ENDIAN);
   offset += 3;
@@ -405,12 +891,196 @@ dissect_dg6(tvbuff_t *tvb, proto_tree *tree)
   ext_len = tvb_get_ntohs(tvb, offset);
   offset += 2;
   end = offset + ext_len;
-  while (offset < end)
-    offset = dissect_extension_header(tvb, dir_tree, offset);
+  if (end > len) {
+    if (complete)
+      expert_add_info_format(pinfo, ti, &ei_mot_short,
+          "Directory extension of %u bytes, but %u are left", ext_len, len - offset);
+    end = len;
+  }
+  dissect_params(tvb, pinfo, dir_tree, ti, offset, end, NULL);
+  if (!complete)
+    return;
+
+  offset = end;
+  for (i = 0; i < objects; i++) {
+    unsigned tid, header_size;
+    proto_item *ei;
+    proto_tree *etree;
+    const char *name;
+
+    if (offset + 2 + 7 > len) {
+      expert_add_info_format(pinfo, ti, &ei_mot_short,
+          "The directory lists %u objects, but holds only %u", objects, i);
+      return;
+    }
+    tid = tvb_get_ntohs(tvb, offset);
+    header_size = mot_header_size(tvb, offset + 2);
+    etree = proto_tree_add_subtree_format(dir_tree, tvb, offset, 2, ett_mot_dir_entry, &ei,
+        "Object, transport id %u", tid);
+    proto_tree_add_item(etree, hf_dir_entry_tid, tvb, offset, 2, ENC_BIG_ENDIAN);
+    name = dissect_mot_header(tvb, pinfo, etree, offset + 2, len - offset - 2, "MOT Header");
+    if (name != NULL)
+      proto_item_append_text(ei, ", %s", name);
+    if (header_size < 7 || offset + 2 + header_size > len)
+      return;   /* dissect_mot_header() has said why */
+    proto_item_set_len(ei, 2 + header_size);
+    offset += 2 + header_size;
+  }
+}
+
+/* The headers of the objects in a complete, uncompressed directory:
+ * transport id -> mot_dir_entry_t. */
+typedef struct {
+  const uint8_t *hdr;      /* header core + extension */
+  unsigned hdr_len;
+  uint32_t dir_frame;      /* frame that completed the directory */
+} mot_dir_entry_t;
+
+static wmem_map_t *
+mot_directory_entries(tvbuff_t *tvb, packet_info *pinfo)
+{
+  unsigned len = tvb_captured_length(tvb);
+  unsigned offset, objects, i;
+  wmem_map_t *map;
+
+  if (len < 13 || (tvb_get_uint8(tvb, 0) & 0x80) != 0)
+    return NULL;
+  objects = tvb_get_ntohs(tvb, 4);
+  offset = 13 + tvb_get_ntohs(tvb, 11);
+  map = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
+  for (i = 0; i < objects; i++) {
+    unsigned tid, header_size;
+    mot_dir_entry_t *e;
+
+    if (offset + 2 + 7 > len)
+      break;
+    tid = tvb_get_ntohs(tvb, offset);
+    header_size = mot_header_size(tvb, offset + 2);
+    if (header_size < 7 || offset + 2 + header_size > len)
+      break;
+    e = wmem_new(wmem_file_scope(), mot_dir_entry_t);
+    e->hdr = (const uint8_t *)tvb_memdup(wmem_file_scope(), tvb, offset + 2, header_size);
+    e->hdr_len = header_size;
+    e->dir_frame = pinfo->num;
+    wmem_map_insert(map, GUINT_TO_POINTER(tid), e);
+    offset += 2 + header_size;
+  }
+  return map;
+}
+
+/* First-pass state of one DCP flow: the last complete MOT directory seen
+ * in each packet mode stream and packet id. */
+typedef struct {
+  wmem_map_t *dir[4][4];
+} mot_conv_t;
+
+static mot_conv_t *
+get_mot_conv(packet_info *pinfo)
+{
+  conversation_t *conv = find_or_create_conversation(pinfo);
+  mot_conv_t *mc = (mot_conv_t *)conversation_get_proto_data(conv, proto_mot);
+
+  if (mc == NULL) {
+    mc = wmem_new0(wmem_file_scope(), mot_conv_t);
+    conversation_add_proto_data(conv, proto_mot, mc);
+  }
+  return mc;
+}
+
+/* Reassembly id: which MOT object of the flow a segment belongs to. */
+static uint32_t
+mot_reasm_id(unsigned stream, unsigned packet_id, unsigned dgtype, unsigned tid)
+{
+  return (stream << 22) | (packet_id << 20) | (dgtype << 16) | tid;
+}
+
+static void
+mot_follow_queue(packet_info *pinfo, unsigned tid, mot_part_t part,
+    const uint8_t *data, unsigned len)
+{
+  mot_follow_data_t *fd;
+
+  if (!have_tap_listener(mot_follow_tap))
+    return;
+  fd = wmem_new(pinfo->pool, mot_follow_data_t);
+  fd->tid = tid;
+  fd->part = part;
+  fd->data = data;
+  fd->len = len;
+  tap_queue_packet(mot_follow_tap, pinfo, fd);
+}
+
+/* A complete MOT object (header, body or directory) in this frame. */
+static void
+dissect_mot_object(tvbuff_t *obj_tvb, packet_info *pinfo, proto_tree *mot_tree,
+    const mot_dg_t *dg, unsigned stream, unsigned packet_id, uint32_t id)
+{
+  unsigned len = tvb_captured_length(obj_tvb);
+  const uint8_t *obj = (const uint8_t *)tvb_memdup(pinfo->pool, obj_tvb, 0, len);
+  const char *name = NULL;
+
+  switch (dg->dgtype) {
+    case 3:
+      name = dissect_mot_header(obj_tvb, pinfo, mot_tree, 0, len, "MOT Header");
+      mot_follow_queue(pinfo, dg->tid, MOT_PART_HEADER, obj, len);
+      break;
+
+    case 4:
+    case 5: {
+      /* In directory mode the header is in the directory. Take it from the
+       * last directory complete before this body, as a receiver would. */
+      const mot_dir_entry_t *e;
+
+      if (!PINFO_FD_VISITED(pinfo)) {
+        mot_conv_t *mc = get_mot_conv(pinfo);
+        wmem_map_t *dir = mc->dir[stream][packet_id];
+        e = dir ? (const mot_dir_entry_t *)wmem_map_lookup(dir, GUINT_TO_POINTER(dg->tid)) : NULL;
+        if (e != NULL)
+          p_add_proto_data(wmem_file_scope(), pinfo, proto_mot, id, (void *)e);
+      } else {
+        e = (const mot_dir_entry_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_mot, id);
+      }
+      if (e != NULL) {
+        tvbuff_t *hdr_tvb = tvb_new_child_real_data(obj_tvb, e->hdr, e->hdr_len, e->hdr_len);
+        proto_item *fi;
+
+        add_new_data_source(pinfo, hdr_tvb, "MOT Header (from directory)");
+        fi = proto_tree_add_uint(mot_tree, hf_from_directory, obj_tvb, 0, 0, e->dir_frame);
+        proto_item_set_generated(fi);
+        name = dissect_mot_header(hdr_tvb, pinfo, mot_tree, 0, e->hdr_len, "MOT Header (from directory)");
+        mot_follow_queue(pinfo, dg->tid, MOT_PART_HEADER, e->hdr, e->hdr_len);
+      }
+      if (len > 0)
+        proto_tree_add_item(mot_tree, hf_body, obj_tvb, 0, len, ENC_NA);
+      mot_follow_queue(pinfo, dg->tid, MOT_PART_BODY, obj, len);
+      break;
+    }
+
+    case 6:
+      dissect_directory(obj_tvb, pinfo, mot_tree, true);
+      if (!PINFO_FD_VISITED(pinfo)) {
+        wmem_map_t *dir = mot_directory_entries(obj_tvb, pinfo);
+        if (dir != NULL)
+          get_mot_conv(pinfo)->dir[stream][packet_id] = dir;
+      }
+      mot_follow_queue(pinfo, dg->tid, MOT_PART_DIRECTORY, obj, len);
+      break;
+
+    case 7:
+      if (len > 0)
+        proto_tree_add_item(mot_tree, hf_compressed_dir, obj_tvb, 0, len, ENC_NA);
+      mot_follow_queue(pinfo, dg->tid, MOT_PART_DIRECTORY, obj, len);
+      break;
+  }
+
+  if (name != NULL)
+    col_append_fstr(pinfo->cinfo, COL_INFO, " [%u bytes, %s]", len, name);
+  else
+    col_append_fstr(pinfo->cinfo, COL_INFO, " [%u bytes]", len);
 }
 
 static bool
-dissect_mot(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
+dissect_mot(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 {
   mot_dg_t dg;
   proto_item *ti, *ci;
@@ -430,6 +1100,12 @@ dissect_mot(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
       "Multimedia Object Transfer (MOT), %s, transport id %u, segment %u",
       val_to_str_const(dg.dgtype, dg_type_vals, "?"), dg.tid, dg.segnum);
   mot_tree = proto_item_add_subtree(ti, ett_mot);
+  proto_tree_add_item(mot_tree, hf_tid, tvb, dg.seg_hdr_offset - dg.uaf_len, 2, ENC_BIG_ENDIAN);
+
+  /* for Follow MOT Stream on this frame */
+  if (p_get_proto_data(wmem_file_scope(), pinfo, proto_mot, MOT_KEY_FIRST_TID) == NULL)
+    p_add_proto_data(wmem_file_scope(), pinfo, proto_mot, MOT_KEY_FIRST_TID,
+        GUINT_TO_POINTER(dg.tid + 1));
 
   dg_tree = proto_tree_add_subtree_format(mot_tree, tvb, 0, -1, ett_mot_dg, NULL,
       "Data Group type %u", dg.dgtype);
@@ -482,7 +1158,36 @@ dissect_mot(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
     proto_item_set_generated(ci);
   }
 
-  if (dg.dgtype == 6 && dg.segnum == 0)
-    dissect_dg6(seg_tvb, mot_tree);
+  /* Reassemble the object. Segments of one object may come in any order
+   * (a carousel can be picked up anywhere) and be repeated. */
+  {
+    const drm_msc_ctx_t *ctx = (const drm_msc_ctx_t *)data;
+    unsigned stream = 0, packet_id = 0;
+    uint32_t id;
+    fragment_head *fd_head;
+    tvbuff_t *obj_tvb;
+    bool save_fragmented = pinfo->fragmented;
+
+    if (ctx != NULL) {
+      if (ctx->stream >= 0 && ctx->stream <= 3)
+        stream = (unsigned)ctx->stream;
+      if (ctx->packet_id >= 0 && ctx->packet_id <= 3)
+        packet_id = (unsigned)ctx->packet_id;
+    }
+    id = mot_reasm_id(stream, packet_id, dg.dgtype, dg.tid);
+
+    pinfo->fragmented = true;
+    fd_head = fragment_add_seq_check(&mot_reassembly_table, seg_tvb, 0, pinfo,
+        id, NULL, dg.segnum, dg.data_len, !dg.last);
+    obj_tvb = process_reassembled_data(seg_tvb, 0, pinfo,
+        val_to_str_const(dg.dgtype, dg_type_vals, "MOT object"),
+        fd_head, &mot_frag_items, NULL, mot_tree);
+    pinfo->fragmented = save_fragmented;
+
+    if (obj_tvb != NULL)
+      dissect_mot_object(obj_tvb, pinfo, mot_tree, &dg, stream, packet_id, id);
+    else if (dg.dgtype == 6 && dg.segnum == 0)
+      dissect_directory(seg_tvb, pinfo, mot_tree, false);
+  }
   return true;
 }

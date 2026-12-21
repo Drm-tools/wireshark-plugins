@@ -28,6 +28,12 @@ Usage: gen_captures.py OUTDIR
                    the longitude not available, rdbv of odd length;
                    RSCI revision 4.0 (TS 102 349 V3.1.1) with an HVXC rafs;
                    RSCI revisions 3.2 and 3.1 (older than 4.0)
+  mot.pcap         a MOT carousel for Follow MOT Stream: an object in header
+                   mode picked up in the middle of its body and sent twice,
+                   an object with the same transport id on another packet
+                   id, and an object in directory mode whose body is
+                   complete once before and once after the directory.
+                   mot_TID.expect hold the follow output (raw, data lines)
 """
 import struct, sys, os
 
@@ -190,6 +196,36 @@ def mot_directory_dg(tid=0x1234):
     dgh = bytes([0x40 | 0x20 | 0x10 | 6, 0x00])  # crc, seg, ua flags, type 6
     dg = dgh + sess + uaf + seghdr + dirhdr
     return dg + struct.pack('>H', crc16(dg))
+
+def mot_dg(dgtype, tid, segnum, last, seg, ci=0):
+    """One MOT data group (EN 300 401 5.3.3) with segmentation header."""
+    dgh = bytes([0x40 | 0x20 | 0x10 | dgtype, (ci & 0xf) << 4])  # crc, seg, ua flags
+    sess = struct.pack('>H', (0x8000 if last else 0) | segnum)
+    uaf = bytes([0x10 | 2]) + struct.pack('>H', tid)
+    seghdr = struct.pack('>H', len(seg))                    # repetition count 0
+    dg = dgh + sess + uaf + seghdr + seg
+    return dg + struct.pack('>H', crc16(dg))
+
+def mot_segments(dgtype, tid, data, size):
+    segs = [data[i:i + size] for i in range(0, len(data), size)]
+    return [mot_dg(dgtype, tid, n, n == len(segs) - 1, sg, n) for n, sg in enumerate(segs)]
+
+def mot_header(body_size, ctype, csub, name):
+    """MOT header core + a ContentName parameter in UTF-8 (EN 301 234 6.1)."""
+    nm = bytes([15 << 4]) + name.encode()
+    ext = bytes([0xc0 | 0x0c, len(nm)]) + nm
+    hsize = 7 + len(ext)
+    core = (body_size << 28) | (hsize << 15) | (ctype << 9) | csub
+    return core.to_bytes(7, 'big') + ext
+
+def mot_directory(entries, segsize):
+    """Uncompressed MOT directory (EN 301 234 7.2.2) without extension."""
+    objs = b''.join(struct.pack('>H', tid) + hdr for tid, hdr in entries)
+    size = 13 + len(objs)
+    return struct.pack('>IH', size, len(entries)) + (300).to_bytes(3, 'big') + \
+        struct.pack('>HH', segsize, 0) + objs
+
+MOT_EXPECT = {}
 
 # ---------------------------------------------------------------- captures
 def normal():
@@ -400,6 +436,51 @@ def rscimisc():
             af(ptr('RSCI', 3, 2) + tag('dlfc', b'\0\0\0\5') + tag('rpro', b'A'), 5),
             af(ptr('RSCI', 3, 1) + tag('dlfc', b'\0\0\0\6') + tag('rpro', b'A'), 6)]
 
+def mot():
+    plen, ppf = 40, 4                       # packet length, packets per frame
+    body1 = b''.join(b'Header mode object, line %02d.\n' % i for i in range(8))
+    hdr1 = mot_header(len(body1), 1, 0, 'news.txt')
+    body1b = b'Same transport id, other packet id.\n' * 2
+    body2 = b'Directory mode object body.\n' * 3
+    hdr2 = mot_header(len(body2), 1, 0, 'dir \u00e4.txt')
+    directory = mot_directory([(0x1236, hdr2)], 40)
+    B1 = mot_segments(4, 0x1235, body1, 50)
+    H1 = mot_segments(3, 0x1235, hdr1, 50)
+    B1b = mot_segments(4, 0x1235, body1b, 40)
+    B2 = mot_segments(4, 0x1236, body2, 40)
+    D = mot_segments(6, 0x0002, directory, 30)
+    assert len(B1) == 5 and len(B1b) == 2 and len(D) >= 2
+    dus = [(0, B1[3]), (0, B1[4]), (0, H1[0]), (0, B1[0]), (0, B1[1]),
+           (1, B1b[0]), (0, B1[2]), (1, B1b[1]),
+           (0, H1[0])] + [(0, d) for d in B1] + \
+          [(0, d) for d in B2] + [(0, d) for d in D] + [(0, d) for d in B2]
+    packets, ci = [], {0: 0, 1: 0}
+    for pid, du in dus:
+        pp = pm_split(du, pid, plen, ci[pid])
+        ci[pid] = (ci[pid] + len(pp)) % 8
+        packets += pp
+    fill = pm_packet(1, 1, 2, 0, b'', plen, ppi=True)
+    while len(packets) % ppf:
+        packets.append(fill)
+    svc = [(0x123456, 0, 5, 0, 9)]
+    ent = [type0(0, 1, [(0, 200), (0, ppf * (plen + 3))]),
+           type9(0, 0, 0, 1, 2, 3, 0),
+           type5_packet(1, 1, 1, 0, 0, plen),
+           type5_packet(2, 1, 1, 1, 0, plen)]
+    pk = []
+    for i in range(len(packets) // ppf):
+        t = ptr('DMDI') + tag('dlfc', struct.pack('>I', i)) + tag('fac_', fac(i % 3, 5, svc))
+        if i % 3 == 0:
+            t += tag('sdc_', sdc(i % 16, ent, 60))
+        t += tag('robm', b'\x01') + tag('str0', bytes(200))
+        t += tag('str1', b''.join(packets[i * ppf:(i + 1) * ppf]))
+        pk.append(af(t, i))
+    # tshark -z follow,mot,raw,TID: header lines, then body lines after a tab
+    MOT_EXPECT[0x1235] = [hdr1.hex(), '\t' + body1.hex(), '\t' + body1b.hex()]
+    MOT_EXPECT[0x1236] = [hdr2.hex(), '\t' + body2.hex()]
+    MOT_EXPECT[0x0002] = ['\t' + directory.hex()]
+    return pk
+
 if __name__ == '__main__':
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
@@ -409,5 +490,8 @@ if __name__ == '__main__':
                      ('sdcmisc', sdcmisc),
                      ('rsci_long', lambda: rsci_interleave(0)),
                      ('rsci_short', lambda: rsci_interleave(1)),
-                     ('rscimisc', rscimisc)]:
+                     ('rscimisc', rscimisc), ('mot', mot)]:
         pcap(os.path.join(out, name + '.pcap'), fn())
+    for tid, lines in MOT_EXPECT.items():
+        with open(os.path.join(out, 'mot_%u.expect' % tid), 'w') as f:
+            f.write(''.join(l + '\n' for l in sorted(lines)))

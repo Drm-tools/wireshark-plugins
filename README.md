@@ -40,7 +40,49 @@ index counts down to 0 or the SDC multiplex description (type 0) changes.
 Other dissectors can hook into the MSC through the heuristic lists
 `drm-msc` (any stream), `drm-msc.audio`, `drm-msc.text` and `drm-msc.data`.
 Each is called with a `drm_msc_ctx_t *` (see `mdi/drm-data.h`) as its data
-argument, giving the stream number and what the SDC said about it.
+argument, giving the stream number and what the SDC said about it. The
+`drm-packet-mode` list gets the same, with `packet_id` set to the packet id
+of the data unit (it is -1 everywhere else).
+
+## Following MOT objects
+
+The MOT plugin reassembles each MOT object (header, body or directory)
+from its segments, whatever segment the capture starts with and however
+often the carousel repeats it, and offers it to **Follow MOT Stream**, by
+transport id, much as Follow HTTP Stream shows a request and its response:
+
+- **Wireshark**: filter for the transport id, e.g. `mot.tid == 4661`, select
+  one of the packets and choose Analyze → Follow → MOT Stream (or Follow →
+  MOT Stream in the packet list's context menu). The MOT header is shown
+  as the client side (red), the body as the server side (blue). To save the
+  object itself, pick the direction that starts with "MOT body", Show as
+  "Raw", and Save as….
+- **TShark**: `tshark -r capture.pcap -q -z follow,mot,raw,4661` (or
+  `ascii`, `hex`, `yaml`, …): the header lines come first, the body lines
+  are indented by a tab.
+
+What the stream holds:
+
+- Each version of the header and of the body once, in the order they were
+  complete. A carousel repeat of the same bytes is left out; an object that
+  changes under the same transport id shows each version.
+- In header mode the header is the reassembled MOT header (data group
+  type 3). In directory mode it is the object's entry in the last MOT
+  directory complete before the body; a body complete before any
+  directory has no header.
+- Following the transport id of a directory shows the directory (data
+  group type 6, or 7 as sent if it is compressed).
+- Objects are reassembled per DRM stream and packet id, so two packet
+  streams using the same transport id do not mix, but Follow MOT Stream
+  shows both of them.
+- Following from a selected packet uses the transport id of the first MOT
+  data group in it. At the boundary between two objects that may be the
+  one before; use the filter, or tshark, to pick the other.
+
+Useful fields: `mot.tid` (every data group), `mot.reassembled.in` (where
+the object is complete), `mot.body`, `mot.header.content_name`,
+`mot.header.content_type`, `mot.dir.entry.tid` and
+`mot.header.from_directory` (the directory a header was taken from).
 
 ## Requirements
 
@@ -124,6 +166,7 @@ version.
    `DRM Service Data Channel (SDC)` and MSC stream subtrees; display filters
    `drm-di`, `drm-fac`, `drm-sdc`, `drm-msc`, `drm-packet`, `mot` are
    available.
+4. Analyze → Follow should list `MOT Stream`, enabled on MOT packets.
 
 ## Tests
 
@@ -136,7 +179,9 @@ packaged tshark, and uploads `drm-di.so` and `mot.so` as artifacts.
 FAC, SDC, audio and a packet mode stream carrying MOT, an RSCI frame, a
 robustness mode E frame, and some deliberately hostile packet mode
 streams, FAC/SDC blocks with bad CRCs, a reconfiguration, a truncated
-tag item, and RSCI streams with long and short interleaving). `tests/check.sh` generates them and runs `tshark` over each,
+tag item, RSCI streams with long and short interleaving, and a MOT
+carousel in header and directory mode, with the data Follow MOT Stream
+must give back). `tests/check.sh` generates them and runs `tshark` over each,
 one pass and two, with the installed plugins:
 
 ```sh
@@ -191,6 +236,13 @@ with Wireshark 4.7.3 on Manjaro (built with GNU Make rather than Ninja).
 - 2026: RSCI revisions older than 4.0 get a warning too (`drm-di.rsci_old`):
   tag items have changed since, and before 3.2 the `rgps` position rule was
   different.
+- 2026: MOT objects are reassembled from their segments (Wireshark's
+  reassembly, keyed by DRM stream, packet id, data group type and
+  transport id), with the MOT header core and ContentName decoded and the
+  directory's objects listed; Follow MOT Stream (`-z follow,mot,…`) shows
+  a transport id's header and body; new field `mot.tid`. The packet mode
+  dissector passes the packet id to its sub-dissectors
+  (`drm_msc_ctx_t.packet_id`).
 
 ## Disclaimer
 

@@ -174,7 +174,7 @@ proto_register_drm_packet_mode(void)
   expert_register_field_array(expert_pm, ei, array_length(ei));
 
   /* subdissector code: called with the reassembled (or single-packet)
-   * data unit, and a drm_msc_ctx_t * as data */
+   * data unit, and a drm_msc_ctx_t * as data, with packet_id set */
   msc_packet_heur_list = register_heur_dissector_list("drm-packet-mode", proto_drm_packet_mode);
 }
 
@@ -381,7 +381,10 @@ dissect_one_packet(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 
   if (new_tvb) {
     heur_dtbl_entry_t *hdtbl_entry = NULL;
-    if (!dissector_try_heuristic(msc_packet_heur_list, new_tvb, pinfo, tree, &hdtbl_entry, ctx)) {
+    /* tell the sub-dissector which packet id the data unit came from */
+    drm_msc_ctx_t du_ctx = *ctx;
+    du_ctx.packet_id = id;
+    if (!dissector_try_heuristic(msc_packet_heur_list, new_tvb, pinfo, tree, &hdtbl_entry, &du_ctx)) {
       proto_item *di = proto_tree_add_item(tree, hf_packet_du, new_tvb, 0, -1, ENC_NA);
       proto_item_append_text(di, " (%u bytes, stream %d, packet id %u)",
           tvb_reported_length(new_tvb), s, id);

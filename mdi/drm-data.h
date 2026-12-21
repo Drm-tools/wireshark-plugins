@@ -87,10 +87,13 @@ typedef struct _drm_conv_t {
   bool hist_valid[DRM_HIST_LEN];
 } drm_conv_t;
 
-/* Handed by the MSC dissector to its heuristic sub-dissectors as "data". */
+/* Handed by the MSC dissector to its heuristic sub-dissectors as "data".
+ * The packet mode dissector hands a copy with packet_id set to the packet
+ * id (0-3) of the data unit; everywhere else packet_id is -1. */
 typedef struct _drm_msc_ctx_t {
   drm_data_t *drm;
   int stream;
+  int packet_id;
 } drm_msc_ctx_t;
 
 #endif

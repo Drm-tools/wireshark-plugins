@@ -5,7 +5,8 @@
 # usage: tests/check.sh [tshark]
 #
 # Fails if tshark crashes, reports a dissector bug, or if known-good
-# decodes in normal.pcap / modee.pcap are missing. To look for memory
+# decodes are missing, or Follow MOT Stream does not give back the MOT
+# objects in mot.pcap. To look for memory
 # errors, build the plugins with -fsanitize=address, then run with
 # LD_PRELOAD=$(gcc -print-file-name=libasan.so) and
 # WIRESHARK_DEBUG_WMEM_OVERRIDE=simple.
@@ -135,8 +136,30 @@ reject normal "is older than 4.0"
 expect rscimisc "Latitude: 47.070805"
 expect rscimisc "longitude not available"
 expect rscimisc "rdbv is 3 bytes long, expected a multiple of 2"
+# MOT: objects are reassembled from their segments, whatever segment the
+# capture starts with; a body in directory mode takes its header from the
+# last complete directory
+"$TSHARK" -r "$DIR/mot.pcap" -V > "$DIR/mot.txt" 2>/dev/null
+expect mot "MOT Header, news.txt"
+expect mot "Content name: dir ä.txt"
+expect mot "Object, transport id 4662, dir ä.txt"
+expect_frames mot "mot.body" "4 7 8 10"
+expect_frames mot "mot.header.from_directory == 9" "10"
+expect_frames mot "mot.tid == 4662" "7 8 9 10"
+# Follow MOT Stream: a transport id's header and body, each version once
+# however often the carousel repeats it; the same transport id on another
+# packet id is a separate object (gen_captures.py writes the expected data)
+for pass in "" "-2"; do
+  for tid in 4661 4662 2; do
+    "$TSHARK" -q -r "$DIR/mot.pcap" $pass -z follow,mot,raw,$tid 2>/dev/null |
+      grep -E "$(printf '^\t?[0-9a-f]+$')" | sort > "$DIR/mot_$tid.got"
+    if ! cmp -s "$DIR/mot_$tid.got" "$DIR/mot_$tid.expect"; then
+      echo "FAIL: mot: follow,mot,raw,$tid $pass is not the object that was sent"; fail=1
+    fi
+  done
+done
 "$TSHARK" -r "$DIR/rsci_long.pcap" -V > "$DIR/rsci_long.txt" 2>/dev/null
-if grep -q "Malformed" "$DIR/normal.txt" "$DIR/modee.txt" "$DIR/badcrc.txt" "$DIR/sdcmisc.txt" "$DIR/rsci_long.txt"; then
+if grep -q "Malformed" "$DIR/normal.txt" "$DIR/modee.txt" "$DIR/badcrc.txt" "$DIR/sdcmisc.txt" "$DIR/rsci_long.txt" "$DIR/mot.txt"; then
   echo "FAIL: malformed packet in a well-formed capture"; fail=1
 fi
 

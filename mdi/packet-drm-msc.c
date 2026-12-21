@@ -143,6 +143,7 @@ dissect_msc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int s)
    * describe this MSC data (TS 102 349 clause 5.3). */
   ctx->drm = get_drm_msc_data(pinfo);
   ctx->stream = s;
+  ctx->packet_id = -1;
 
   /* this allows external sub-dissectors for the msc */
   if (dissector_try_heuristic(msc_heur_list, tvb, pinfo, msc_tree, &hdtbl_entry, ctx))
