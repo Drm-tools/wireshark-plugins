@@ -16,7 +16,7 @@
 
 /* Bit-by-bit CRC as used by DRM FAC (8 bit, poly 0x11d) and
  * SDC / packet mode (16 bit, poly 0x11021). */
-unsigned long crc_drm(const char *data, size_t bytesize,
+unsigned long crc_drm(const unsigned char *data, size_t bytesize,
 	unsigned short num_crc_bits, unsigned long crc_gen, int invert);
 
 #endif
