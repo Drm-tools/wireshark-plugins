@@ -58,6 +58,17 @@ in the packet bytes, "Reassembled MOT object" and the transport id.
 | `mot.object.tid == 56878` | the same, for one transport id |
 | `mot.object.name == "bce.jpg"` | the same, by name |
 
+JPEG, PNG and GIF bodies are decoded by Wireshark's own dissectors, inside
+the entry, so filters such as `image-jfif` work. The format is taken from
+the MimeType parameter or else from the content type; compressed and
+scrambled bodies are not decoded.
+
+Until an object is complete, the Info column says how much of it has come
+so far, e.g. `[transmitter.jpg: 18 of 20 segments]` (`mot.segments.received`
+and `mot.segments.total`). The total comes from the last segment or, before
+that is there, from the body size in the MOT header; without either only
+the count is shown.
+
 `mot.object.size` is the size of the body. A carousel that sends a whole
 object again completes it again, so it can show more than once. An object
 of a single segment counts too; one that is not complete does not.
@@ -287,6 +298,10 @@ with Wireshark 4.7.3 on Manjaro (built with GNU Make rather than Ninja).
   the end of the capture is no longer dropped; repeated data groups no
   longer leave stale segments behind for the next object with the same
   transport id. Checked against `RTLwithSlideshow_ModeB_10kHz.pcap`.
+- 2026: MOT header parameters of EN 301 234 and SlideShow (TS 101 499) are
+  named and decoded (`mot.param.time`, `mot.param.value`, `mot.param.text`);
+  pictures in reassembled objects are decoded; the Info column shows the
+  progress of unfinished objects.
 
 ## Disclaimer
 

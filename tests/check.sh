@@ -178,6 +178,24 @@ for pass in "" "-2"; do
 done
 "$TSHARK" -q -r "$DIR/mot_repeat.pcap" -z follow,mot,raw,8196 > "$DIR/mot_cut.txt" 2>/dev/null
 expect mot_cut "MOT body (incomplete)"
+# MOT header parameters, pictures shown by Wireshark's own dissectors, and
+# how much of an unfinished object is there
+"$TSHARK" -r "$DIR/mot_image.pcap" -V > "$DIR/mot_image.txt" 2>/dev/null
+expect mot_image "(TriggerTime), 6 byte value: Dec 23, 2026 07:47:12.345"
+expect mot_image "(TriggerTime), 4 byte value: now"
+expect mot_image "(VersionNumber), 1 byte value: 34"
+expect mot_image "(RetransmissionDistance), 4 byte value: 60.5 s"
+expect mot_image "(Expiration), 1 byte value: 0 days 1 h 30 min"
+expect mot_image "(Expiration), 4 byte value: never"
+expect mot_image "(MimeType), 9 byte value: image/png"
+expect mot_image "(CategoryID/SlideID), 2 byte value: category 2, slide 7"
+expect mot_image "Parameter 0x25 (ScopeStart)"
+expect_frames mot_image "png.ihdr.width == 5" "1"
+expect_frames mot_image "image-jfif" "2"
+# the broken JPEG must not hide what comes after it in the frame
+expect_frames mot_image "mot.object.name == \"broken.jpg\" && mot.tid == 12291" "2"
+expect_frames mot_image "mot.object.name == \"late.jpg\"" ""
+expect_frames mot_image "mot.segments.received == 3 && mot.segments.total == 4" "4"
 "$TSHARK" -r "$DIR/rsci_long.pcap" -V > "$DIR/rsci_long.txt" 2>/dev/null
 if grep -q "Malformed" "$DIR/normal.txt" "$DIR/modee.txt" "$DIR/badcrc.txt" "$DIR/sdcmisc.txt" "$DIR/rsci_long.txt" "$DIR/mot.txt"; then
   echo "FAIL: malformed packet in a well-formed capture"; fail=1

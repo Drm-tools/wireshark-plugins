@@ -40,8 +40,11 @@ Usage: gen_captures.py OUTDIR
                    a complete one, one whose transport id is then used again
                    for another object, and one cut off by the end of the
                    capture. export/ holds the files Export Objects must give
+  mot_image.pcap   MOT header parameters of every kind, a PNG that says so only
+                   in its MimeType, a JPEG that is broken, and an object
+                   whose last segment is not in the capture
 """
-import struct, sys, os
+import struct, sys, os, zlib
 
 # ---------------------------------------------------------------- helpers
 def crc_drm(data, bits, gen):
@@ -216,10 +219,10 @@ def mot_segments(dgtype, tid, data, size):
     segs = [data[i:i + size] for i in range(0, len(data), size)]
     return [mot_dg(dgtype, tid, n, n == len(segs) - 1, sg, n) for n, sg in enumerate(segs)]
 
-def mot_header(body_size, ctype, csub, name):
-    """MOT header core + a ContentName parameter in UTF-8 (EN 301 234 6.1)."""
+def mot_header(body_size, ctype, csub, name, params=b''):
+    """MOT header core + parameters, a ContentName in UTF-8 last (EN 301 234 6.1)."""
     nm = bytes([15 << 4]) + name.encode()
-    ext = bytes([0xc0 | 0x0c, len(nm)]) + nm
+    ext = params + bytes([0xc0 | 0x0c, len(nm)]) + nm
     hsize = 7 + len(ext)
     core = (body_size << 28) | (hsize << 15) | (ctype << 9) | csub
     return core.to_bytes(7, 'big') + ext
@@ -515,6 +518,43 @@ def mot_repeat():
     MOT_FILES['cut.incomplete.txt'] = cut[:3 * size]
     return mot_frames(dus, 80, 4)
 
+def mot_image():
+    def par(pid, data):
+        pli = {0: 0, 1: 1, 4: 2}.get(len(data), 3)
+        return bytes([pli << 6 | pid]) + (bytes([len(data)]) if pli == 3 else b'') + data
+    def when(mjd, h, m, sms=None):
+        v = 1 << 31 | mjd << 14 | h << 6 | m
+        if sms is None:
+            return struct.pack('>I', v)
+        return struct.pack('>IH', v | 0x800, sms[0] << 10 | sms[1])
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + \
+            struct.pack('>I', zlib.crc32(kind + data))
+    png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 5, 3, 8, 0, 0, 0, 0)) + \
+        chunk(b'IDAT', zlib.compress(b'\0abcde' * 3)) + chunk(b'IEND', b'')
+    # MJD 61397 is 2026-12-23
+    params = par(0x05, when(61397, 7, 47, (12, 345))) + par(0x04, when(61397, 23, 59)) + \
+        par(0x06, b'\x22') + par(0x07, struct.pack('>I', 605)) + par(0x09, b'\x43') + \
+        par(0x0a, b'\x05') + par(0x0d, b'\1\2\3\4') + par(0x01, b'\0') + \
+        par(0x10, b'image/png') + par(0x25, b'\x02\x07') + par(0x26, b'Weather') + \
+        par(0x27, b'http://example.com/') + par(0x29, b'\1') + par(0x3e, b'\xaa\xbb')
+    # the last marker segment says it is far longer than the file
+    broken = b'\xff\xd8\xff\xe0\x00\x10JFIF\0\1\2\1\0\x48\0\x48\0\0' + \
+        b'\xff\xdb\x40\x00' + bytes(9)
+    late = bytes(range(130))
+    dus = []
+    for tid, hdr, body in [
+            (0x3001, mot_header(len(png), 0, 0, 'five_by_three', params), png),
+            (0x3002, mot_header(len(broken), 2, 1, 'broken.jpg', par(0x05, bytes(4)) +
+                                par(0x09, when(0x1ffff, 23, 59))), broken),
+            (0x3003, mot_header(64, 7, 0, 'guide', par(0x25, when(61397, 0, 0))), late[:64]),
+            (0x3004, mot_header(len(late), 2, 1, 'late.jpg'), late)]:
+        dus += [(0, d) for d in mot_segments(3, tid, hdr, 400)]
+        dus += [(0, d) for d in mot_segments(4, tid, body, 40)]
+    # late.jpg has segments 0 to 3; the capture ends with a repeat of 2
+    dus = dus[:-1] + [dus[-2]]
+    return mot_frames(dus, 80, 4)
+
 if __name__ == '__main__':
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
@@ -525,7 +565,7 @@ if __name__ == '__main__':
                      ('rsci_long', lambda: rsci_interleave(0)),
                      ('rsci_short', lambda: rsci_interleave(1)),
                      ('rscimisc', rscimisc), ('mot', mot),
-                     ('mot_repeat', mot_repeat)]:
+                     ('mot_repeat', mot_repeat), ('mot_image', mot_image)]:
         pcap(os.path.join(out, name + '.pcap'), fn())
     for tid, lines in MOT_EXPECT.items():
         with open(os.path.join(out, 'mot_%u.expect' % tid), 'w') as f:
