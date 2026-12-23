@@ -5,8 +5,8 @@
 # usage: tests/check.sh [tshark]
 #
 # Fails if tshark crashes, reports a dissector bug, or if known-good
-# decodes are missing, or Follow MOT Stream does not give back the MOT
-# objects in mot.pcap. To look for memory
+# decodes are missing, or Follow MOT Stream or Export Objects does not give
+# back the MOT objects in mot.pcap and mot_repeat.pcap. To look for memory
 # errors, build the plugins with -fsanitize=address, then run with
 # LD_PRELOAD=$(gcc -print-file-name=libasan.so) and
 # WIRESHARK_DEBUG_WMEM_OVERRIDE=simple.
@@ -144,6 +144,14 @@ expect mot "MOT Header, news.txt"
 expect mot "Content name: dir ä.txt"
 expect mot "Object, transport id 4662, dir ä.txt"
 expect_frames mot "mot.body" "4 7 8 10"
+# a whole object has an entry of its own at the top level, like a
+# reassembled IP datagram; mot.object shows only the frames with one
+expect_frames mot "mot.object" "4 7 8 10"
+expect_frames mot "mot.object.tid == 4662" "8 10"
+expect_frames mot "mot.object.name == \"news.txt\"" "4 7"
+if ! grep -q "^Reassembled MOT object, Transport Id: 4661, news.txt, " "$DIR/mot.txt"; then
+  echo "FAIL: mot: no top level entry for the reassembled object"; fail=1
+fi
 expect_frames mot "mot.header.from_directory == 9" "10"
 expect_frames mot "mot.tid == 4662" "7 8 9 10"
 # Follow MOT Stream: a transport id's header and body, each version once
@@ -158,6 +166,18 @@ for pass in "" "-2"; do
     fi
   done
 done
+# Export Objects, with every data group sent three times: whole objects, a
+# transport id used twice, and what there is of an object that is cut off;
+# nothing for an object whose start was missed. One pass and two (as in the
+# GUI) must agree.
+for pass in "" "-2"; do
+  "$TSHARK" -q -r "$DIR/mot_repeat.pcap" $pass --export-objects "mot,$DIR/got$pass" > /dev/null 2>&1
+  if ! diff -r "$DIR/export" "$DIR/got$pass"; then
+    echo "FAIL: mot_repeat: --export-objects mot $pass did not give the files that were sent"; fail=1
+  fi
+done
+"$TSHARK" -q -r "$DIR/mot_repeat.pcap" -z follow,mot,raw,8196 > "$DIR/mot_cut.txt" 2>/dev/null
+expect mot_cut "MOT body (incomplete)"
 "$TSHARK" -r "$DIR/rsci_long.pcap" -V > "$DIR/rsci_long.txt" 2>/dev/null
 if grep -q "Malformed" "$DIR/normal.txt" "$DIR/modee.txt" "$DIR/badcrc.txt" "$DIR/sdcmisc.txt" "$DIR/rsci_long.txt" "$DIR/mot.txt"; then
   echo "FAIL: malformed packet in a well-formed capture"; fail=1

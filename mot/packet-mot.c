@@ -19,11 +19,15 @@
  * transport id: the header (data group type 3, or the object's entry in
  * the MOT directory) is one side of the stream, the body (or directory)
  * the other. Repeats of the same object in the carousel are shown once.
+ * File > Export Objects > MOT saves the bodies as files, named by the
+ * ContentName in their header. Both also give what there is of a body that
+ * the capture does not hold completely, as long as its start is there.
  */
 
 #define WS_BUILD_DLL
 #include <wireshark.h>
 #include <wsutil/plugins.h>
+#include <wsutil/str_util.h>
 #include <epan/packet.h>
 #include <epan/expert.h>
 #include <epan/reassemble.h>
@@ -31,6 +35,7 @@
 #include <epan/proto_data.h>
 #include <epan/tap.h>
 #include <epan/follow.h>
+#include <epan/export_object.h>
 #include <stdio.h>
 #include <string.h>
 #include "drm-compat.h"
@@ -64,6 +69,7 @@ static int ett_mot_param = -1;
 static int ett_mot_dir_entry = -1;
 static int ett_mot_segment = -1;
 static int ett_mot_segments = -1;
+static int ett_mot_object = -1;
 
 static int hf_ext_flag = -1;
 static int hf_crc_flag = -1;
@@ -106,6 +112,12 @@ static int hf_param_data = -1;
 static int hf_content_name_charset = -1;
 static int hf_content_name = -1;
 static int hf_from_directory = -1;
+static int hf_repeat_of = -1;
+static int hf_object = -1;
+static int hf_object_tid = -1;
+static int hf_object_name = -1;
+static int hf_object_size = -1;
+static int hf_header_in = -1;
 
 static int hf_mot_segments = -1;
 static int hf_mot_segment = -1;
@@ -121,8 +133,10 @@ static int hf_mot_reassembled_data = -1;
 
 static expert_field ei_mot_bad_length = EI_INIT;
 static expert_field ei_mot_short = EI_INIT;
+static expert_field ei_mot_body_size = EI_INIT;
 
 static int mot_follow_tap = -1;
+static int mot_eo_tap = -1;
 static reassembly_table mot_reassembly_table;
 
 static const fragment_items mot_frag_items = {
@@ -206,10 +220,12 @@ plugin_describe(void)
 /* ------------------------------------------------------------------ */
 /* Follow MOT Stream                                                   */
 /*                                                                     */
-/* The "stream" is the transport id. The tap gets one record per       */
-/* reassembled header, body or directory, in the frame that completed  */
-/* it; the header is the client side of the stream, the body or        */
-/* directory the server side.                                          */
+/* The "stream" is the transport id. The tap gets a record for every   */
+/* complete header, body or directory, in the frame that completed it; */
+/* the header is the client side of the stream, the body or directory  */
+/* the server side. For a body or directory still in progress it gets  */
+/* what is there from its start up to the first missing segment, so    */
+/* that an object cut off by the end of the capture is not lost.       */
 /* ------------------------------------------------------------------ */
 
 typedef enum {
@@ -218,15 +234,56 @@ typedef enum {
   MOT_PART_DIRECTORY
 } mot_part_t;
 
+/* What a MOT header says about its object. */
 typedef struct {
+  unsigned body_size;
+  unsigned type, subtype;
+  const char *name;        /* ContentName, or NULL */
+} mot_hdr_info_t;
+
+/* What the tap listeners get, for Follow MOT Stream and Export Objects. */
+typedef struct {
+  unsigned stream;         /* DRM stream and packet id */
+  unsigned packet_id;
   unsigned tid;
   mot_part_t part;
+  bool scrambled;          /* body of data group type 5 */
+  bool complete;           /* false: only the first len bytes */
   const uint8_t *data;
   unsigned len;
-} mot_follow_data_t;
+  const mot_hdr_info_t *hdr; /* of the object, or NULL if not known */
+} mot_tap_data_t;
 
-/* p_add_proto_data() keys; reassembly ids (mot_reasm_id()) are never 0 */
+/* How a tap record relates to an object that a listener already has. */
+typedef enum {
+  MOT_OTHER,               /* something else */
+  MOT_KNOWN,               /* the same, or less of it */
+  MOT_GROWN                /* more of the same object */
+} mot_compare_t;
+
+static mot_compare_t
+mot_compare(const uint8_t *have, unsigned have_len, bool have_complete, const mot_tap_data_t *fd)
+{
+  unsigned common = MIN(have_len, fd->len);
+
+  if (common > 0 && memcmp(have, fd->data, common) != 0)
+    return MOT_OTHER;
+  if (have_complete) {
+    if (fd->len > have_len || (fd->complete && fd->len != have_len))
+      return MOT_OTHER;
+    return MOT_KNOWN;
+  }
+  if (fd->complete)
+    return fd->len >= have_len ? MOT_GROWN : MOT_OTHER;
+  return fd->len > have_len ? MOT_GROWN : MOT_KNOWN;
+}
+
+/* p_add_proto_data() keys. File scope: the first transport id of the frame,
+ * and from MOT_KEY_RESULT on a mot_result_t for each MOT data group in it.
+ * Packet scope: the number of MOT data groups dissected so far. */
 #define MOT_KEY_FIRST_TID 0
+#define MOT_KEY_RESULT    1
+#define MOT_KEY_DG_COUNT  0
 
 static char *
 mot_follow_index_filter(unsigned stream, unsigned sub_stream _U_)
@@ -273,8 +330,17 @@ mot_follow_set_name(address *addr, const char *name)
 {
   address tmp;
 
+  free_address(addr);
   set_address(&tmp, AT_STRINGZ, (int)strlen(name) + 1, name);
   copy_address(addr, &tmp);
+}
+
+static const char *
+mot_follow_server_name(const mot_tap_data_t *fd)
+{
+  if (fd->part == MOT_PART_DIRECTORY)
+    return fd->complete ? "MOT directory" : "MOT directory (incomplete)";
+  return fd->complete ? "MOT body" : "MOT body (incomplete)";
 }
 
 /* The display filter picks whole frames, and a frame can complete objects
@@ -299,7 +365,7 @@ mot_follow_tap_listener(void *tapdata, packet_info *pinfo,
     epan_dissect_t *edt _U_, const void *data, tap_flags_t flags _U_)
 {
   follow_info_t *follow_info = (follow_info_t *)tapdata;
-  const mot_follow_data_t *fd = (const mot_follow_data_t *)data;
+  const mot_tap_data_t *fd = (const mot_tap_data_t *)data;
   bool is_server = fd->part != MOT_PART_HEADER;
   follow_record_t *follow_record;
   GList *cur;
@@ -309,24 +375,47 @@ mot_follow_tap_listener(void *tapdata, packet_info *pinfo,
 
   if (follow_info->client_ip.type == AT_NONE) {
     mot_follow_set_name(&follow_info->client_ip, "MOT header");
-    mot_follow_set_name(&follow_info->server_ip,
-        fd->part == MOT_PART_DIRECTORY ? "MOT directory" : "MOT body");
     follow_info->client_port = fd->tid;
     follow_info->server_port = fd->tid;
   }
+  if (follow_info->server_ip.type == AT_NONE)
+    mot_follow_set_name(&follow_info->server_ip, "MOT body");
 
-  /* A carousel sends the same object over and over: show each version
-   * of the header and of the body once. */
+  /* A carousel sends the same object over and over: show each version of
+   * the header and of the body once. A record of an object in progress grows
+   * as more of it comes in. follow_record_t.seq, which is for TCP only,
+   * says whether the record is complete. */
   for (cur = follow_info->payload; cur != NULL; cur = g_list_next(cur)) {
+    unsigned have;
+
     follow_record = (follow_record_t *)cur->data;
-    if (follow_record->is_server == is_server && follow_record->data->len == fd->len &&
-        (fd->len == 0 || memcmp(follow_record->data->data, fd->data, fd->len) == 0))
-      return TAP_PACKET_DONT_REDRAW;
+    have = follow_record->data->len;
+    if (follow_record->is_server != is_server)
+      continue;
+    switch (mot_compare(follow_record->data->data, have, follow_record->seq != 0, fd)) {
+      case MOT_OTHER:
+        continue;
+      case MOT_KNOWN:
+        return TAP_PACKET_DONT_REDRAW;
+      case MOT_GROWN:
+        break;
+    }
+    g_byte_array_append(follow_record->data, fd->data + have, fd->len - have);
+    follow_info->bytes_written[is_server] += fd->len - have;
+    follow_record->packet_num = pinfo->num;
+    follow_record->abs_ts = pinfo->fd->abs_ts;
+    follow_record->seq = fd->complete;
+    if (is_server)
+      mot_follow_set_name(&follow_info->server_ip, mot_follow_server_name(fd));
+    return TAP_PACKET_DONT_REDRAW;
   }
 
+  if (is_server)
+    mot_follow_set_name(&follow_info->server_ip, mot_follow_server_name(fd));
   follow_record = g_new0(follow_record_t, 1);
   follow_record->is_server = is_server;
   follow_record->packet_num = pinfo->num;
+  follow_record->seq = fd->complete;
   follow_record->abs_ts = pinfo->fd->abs_ts;
   follow_record->data = g_byte_array_sized_new(fd->len);
   g_byte_array_append(follow_record->data, fd->data, fd->len);
@@ -334,6 +423,165 @@ mot_follow_tap_listener(void *tapdata, packet_info *pinfo,
   follow_info->bytes_written[is_server] += fd->len;
   follow_info->payload = g_list_prepend(follow_info->payload, follow_record);
   return TAP_PACKET_DONT_REDRAW;
+}
+
+/* ------------------------------------------------------------------ */
+/* File > Export Objects > MOT                                         */
+/* ------------------------------------------------------------------ */
+
+/* One MOT body in the export list. Wireshark only knows the first member,
+ * and frees the whole with g_free(). */
+typedef struct {
+  export_object_entry_t eo;
+  unsigned stream, packet_id, tid;
+  bool complete;
+  bool has_header;
+  mot_hdr_info_t info;     /* info.name points to name, or is NULL */
+  char name[256];
+} mot_eo_entry_t;
+
+/* ContentType and ContentSubType (TS 101 756 table 17) as a MIME type */
+static const char *
+mot_mime_type(unsigned type, unsigned subtype)
+{
+  switch (type << 9 | subtype) {
+    case 1 << 9 | 0:
+    case 1 << 9 | 1:
+      return "text/plain";
+    case 1 << 9 | 2:
+      return "text/html";
+    case 2 << 9 | 0:
+      return "image/gif";
+    case 2 << 9 | 1:
+      return "image/jpeg";
+    case 2 << 9 | 2:
+      return "image/bmp";
+    case 2 << 9 | 3:
+      return "image/png";
+    default:
+      return NULL;
+  }
+}
+
+static void
+mot_eo_set_header(mot_eo_entry_t *e, const mot_hdr_info_t *info)
+{
+  e->has_header = true;
+  e->info = *info;
+  if (info->name != NULL && info->name[0] != '\0') {
+    (void)g_strlcpy(e->name, info->name, sizeof(e->name));
+    ws_utf8_truncate(e->name, strlen(e->name));
+    e->info.name = e->name;
+  } else {
+    e->info.name = NULL;
+  }
+}
+
+/* Fill in the texts from what is known about the object so far. */
+static void
+mot_eo_describe(mot_eo_entry_t *e)
+{
+  const char *mime = e->has_header ? mot_mime_type(e->info.type, e->info.subtype) : NULL;
+  const char *ext = mime ? eo_ct2ext(mime) : NULL;
+  GString *name = g_string_new(e->info.name);
+  GString *host = g_string_new(NULL);
+
+  if (e->info.name == NULL) {
+    g_string_printf(name, "mot_%u", e->tid);
+    if (ext != NULL)
+      g_string_append_printf(name, ".%s", ext);
+  }
+  g_string_printf(host, "Stream %u, packet id %u, transport id %u",
+      e->stream, e->packet_id, e->tid);
+  if (!e->complete) {
+    /* name.jpg -> name.incomplete.jpg, so it still opens as what it is */
+    const char *dot = strrchr(name->str, '.');
+    const char *slash = strrchr(name->str, '/');
+
+    if (dot == NULL || dot == name->str || (slash != NULL && dot < slash))
+      g_string_append(name, ".incomplete");
+    else
+      g_string_insert(name, dot - name->str, ".incomplete");
+    if (e->has_header)
+      g_string_append_printf(host, " (incomplete: %zu of %u bytes)",
+          e->eo.payload_len, e->info.body_size);
+    else
+      g_string_append_printf(host, " (incomplete: first %zu bytes)", e->eo.payload_len);
+  }
+
+  g_free(e->eo.hostname);
+  g_free(e->eo.content_type);
+  g_free(e->eo.filename);
+  e->eo.hostname = g_string_free(host, FALSE);
+  e->eo.filename = g_string_free(name, FALSE);
+  if (mime != NULL)
+    e->eo.content_type = g_strdup(mime);
+  else if (e->has_header)
+    e->eo.content_type = ws_strdup_printf("MOT type %u/%u", e->info.type, e->info.subtype);
+  else
+    e->eo.content_type = g_strdup("unknown");
+}
+
+static tap_packet_status
+mot_eo_packet(void *tapdata, packet_info *pinfo, epan_dissect_t *edt _U_,
+    const void *data, tap_flags_t flags _U_)
+{
+  export_object_list_t *list = (export_object_list_t *)tapdata;
+  const mot_tap_data_t *fd = (const mot_tap_data_t *)data;
+  tap_packet_status status = TAP_PACKET_DONT_REDRAW;
+  mot_eo_entry_t *e;
+  int row;
+
+  if (fd->part == MOT_PART_DIRECTORY || fd->scrambled)
+    return status;
+
+  for (row = 0; (e = (mot_eo_entry_t *)list->get_entry(list->gui_data, row)) != NULL; row++) {
+    if (e->stream != fd->stream || e->packet_id != fd->packet_id || e->tid != fd->tid)
+      continue;
+
+    if (fd->part == MOT_PART_HEADER) {
+      /* the capture started after the header of this body was sent */
+      if (!e->has_header && fd->hdr != NULL) {
+        mot_eo_set_header(e, fd->hdr);
+        mot_eo_describe(e);
+        status = TAP_PACKET_REDRAW;
+      }
+      continue;
+    }
+
+    switch (mot_compare(e->eo.payload_data, (unsigned)e->eo.payload_len, e->complete, fd)) {
+      case MOT_OTHER:
+        continue;
+      case MOT_KNOWN:
+        return status;
+      case MOT_GROWN:
+        e->eo.payload_data = (uint8_t *)g_realloc(e->eo.payload_data, fd->len);
+        memcpy(e->eo.payload_data, fd->data, fd->len);
+        e->eo.payload_len = fd->len;
+        e->eo.pkt_num = pinfo->num;
+        e->complete = fd->complete;
+        if (!e->has_header && fd->hdr != NULL)
+          mot_eo_set_header(e, fd->hdr);
+        mot_eo_describe(e);
+        return TAP_PACKET_REDRAW;
+    }
+  }
+  if (fd->part == MOT_PART_HEADER || fd->len == 0)
+    return status;
+
+  e = g_new0(mot_eo_entry_t, 1);
+  e->stream = fd->stream;
+  e->packet_id = fd->packet_id;
+  e->tid = fd->tid;
+  e->complete = fd->complete;
+  e->eo.pkt_num = pinfo->num;
+  e->eo.payload_len = fd->len;
+  e->eo.payload_data = (uint8_t *)g_memdup2(fd->data, fd->len);
+  if (fd->hdr != NULL)
+    mot_eo_set_header(e, fd->hdr);
+  mot_eo_describe(e);
+  list->add_entry(list->gui_data, &e->eo);
+  return TAP_PACKET_REDRAW;
 }
 
 void
@@ -545,6 +793,36 @@ proto_register_mot(void)
       FT_FRAMENUM, BASE_NONE, NULL, 0,
       "the frame that completed the MOT directory this header was taken from", HFILL}
      },
+    {&hf_object,
+     {"Reassembled MOT object", "mot.object",
+      FT_NONE, BASE_NONE, NULL, 0,
+      "A whole MOT object, in the frame that completed it", HFILL}
+     },
+    {&hf_object_tid,
+     {"Transport Id", "mot.object.tid",
+      FT_UINT16, BASE_DEC_HEX, NULL, 0,
+      "Transport id of the reassembled MOT object", HFILL}
+     },
+    {&hf_object_name,
+     {"Name", "mot.object.name",
+      FT_STRING, BASE_NONE, NULL, 0,
+      "ContentName of the reassembled MOT object", HFILL}
+     },
+    {&hf_object_size,
+     {"Size", "mot.object.size",
+      FT_UINT32, BASE_DEC, NULL, 0,
+      "Size in bytes of the body of the reassembled MOT object", HFILL}
+     },
+    {&hf_header_in,
+     {"Header in frame", "mot.header.in",
+      FT_FRAMENUM, BASE_NONE, NULL, 0,
+      "the frame that holds the MOT header of this object", HFILL}
+     },
+    {&hf_repeat_of,
+     {"Repeat of the segment that completed the object in", "mot.repeat_of",
+      FT_FRAMENUM, BASE_NONE, NULL, 0,
+      "This segment was sent again after it had completed its MOT object", HFILL}
+     },
     {&hf_mot_segments,
      {"MOT segments", "mot.segments",
       FT_NONE, BASE_NONE, NULL, 0, NULL, HFILL}
@@ -597,7 +875,10 @@ proto_register_mot(void)
         "Length field does not fit the data group", EXPFILL }},
     { &ei_mot_short,
       { "mot.short", PI_PROTOCOL, PI_WARN,
-        "MOT header or directory is shorter than it says", EXPFILL }}
+        "MOT header or directory is shorter than it says", EXPFILL }},
+    { &ei_mot_body_size,
+      { "mot.body_size_mismatch", PI_PROTOCOL, PI_WARN,
+        "The MOT body does not have the size its header gives", EXPFILL }}
   };
 
   /* Setup protocol subtree array */
@@ -610,7 +891,8 @@ proto_register_mot(void)
     &ett_mot_param,
     &ett_mot_dir_entry,
     &ett_mot_segment,
-    &ett_mot_segments
+    &ett_mot_segments,
+    &ett_mot_object
   };
   expert_module_t *expert_mot;
 
@@ -630,6 +912,7 @@ proto_register_mot(void)
   register_follow_stream(proto_mot, "mot_follow", mot_follow_conv_filter,
       mot_follow_index_filter, mot_follow_address_filter, mot_port_to_display,
       mot_follow_tap_listener, NULL, NULL);
+  mot_eo_tap = register_export_object(proto_mot, mot_eo_packet, NULL);
 }
 
 void
@@ -928,14 +1211,39 @@ dissect_directory(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, bool comp
   }
 }
 
-/* The headers of the objects in a complete, uncompressed directory:
- * transport id -> mot_dir_entry_t. */
+/* The header of an object, from a MOT header or a MOT directory. */
 typedef struct {
+  unsigned tid;
   const uint8_t *hdr;      /* header core + extension */
   unsigned hdr_len;
-  uint32_t dir_frame;      /* frame that completed the directory */
+  uint32_t frame;          /* frame that completed the header or directory */
+  mot_hdr_info_t info;
 } mot_dir_entry_t;
 
+/* Keep the header of len (at least 7) bytes at offset. */
+static mot_dir_entry_t *
+mot_keep_header(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, unsigned len, unsigned tid)
+{
+  mot_dir_entry_t *e = wmem_new0(wmem_file_scope(), mot_dir_entry_t);
+  tvbuff_t *hdr_tvb = tvb_new_subset_length(tvb, offset, len);
+  const char *name = NULL;
+  unsigned pos = 7;
+
+  e->tid = tid;
+  e->hdr = (const uint8_t *)tvb_memdup(wmem_file_scope(), hdr_tvb, 0, len);
+  e->hdr_len = len;
+  e->frame = pinfo->num;
+  e->info.body_size = tvb_get_ntohl(hdr_tvb, 0) >> 4;
+  e->info.type = (tvb_get_ntohs(hdr_tvb, 5) >> 9) & 0x3f;
+  e->info.subtype = tvb_get_ntohs(hdr_tvb, 5) & 0x1ff;
+  while (pos != 0 && pos < len)
+    pos = dissect_param(hdr_tvb, pinfo, NULL, pos, len, &name);
+  e->info.name = name ? wmem_strdup(wmem_file_scope(), name) : NULL;
+  return e;
+}
+
+/* The headers of the objects in a complete, uncompressed directory:
+ * transport id -> mot_dir_entry_t. */
 static wmem_map_t *
 mot_directory_entries(tvbuff_t *tvb, packet_info *pinfo)
 {
@@ -950,7 +1258,6 @@ mot_directory_entries(tvbuff_t *tvb, packet_info *pinfo)
   map = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
   for (i = 0; i < objects; i++) {
     unsigned tid, header_size;
-    mot_dir_entry_t *e;
 
     if (offset + 2 + 7 > len)
       break;
@@ -958,21 +1265,42 @@ mot_directory_entries(tvbuff_t *tvb, packet_info *pinfo)
     header_size = mot_header_size(tvb, offset + 2);
     if (header_size < 7 || offset + 2 + header_size > len)
       break;
-    e = wmem_new(wmem_file_scope(), mot_dir_entry_t);
-    e->hdr = (const uint8_t *)tvb_memdup(wmem_file_scope(), tvb, offset + 2, header_size);
-    e->hdr_len = header_size;
-    e->dir_frame = pinfo->num;
-    wmem_map_insert(map, GUINT_TO_POINTER(tid), e);
+    wmem_map_insert(map, GUINT_TO_POINTER(tid),
+        mot_keep_header(tvb, pinfo, offset + 2, header_size, tid));
     offset += 2 + header_size;
   }
   return map;
 }
 
-/* First-pass state of one DCP flow: the last complete MOT directory seen
- * in each packet mode stream and packet id. */
+/* The segment that completed an object, to know it again when it is
+ * repeated right afterwards. */
 typedef struct {
+  unsigned segnum;
+  unsigned len;
+  const uint8_t *data;
+  uint32_t frame;
+} mot_completed_t;
+
+/* First-pass state of one DCP flow. */
+typedef struct {
+  /* the last complete MOT directory in each packet mode stream and packet id */
   wmem_map_t *dir[4][4];
+  /* header mode: mot_reasm_id() of the header -> its mot_dir_entry_t */
+  wmem_map_t *headers;
+  /* mot_reasm_id() -> mot_completed_t, until another segment comes */
+  wmem_map_t *completed;
 } mot_conv_t;
+
+/* What the first pass found out about one MOT data group. */
+typedef struct {
+  bool complete;               /* completed its object */
+  uint32_t repeat_of;          /* frame of the segment it repeats, or 0 */
+  const mot_dir_entry_t *hdr;  /* the header that goes with this body */
+  bool hdr_from_dir;
+  wmem_map_t *dir;             /* the objects in this directory */
+  const uint8_t *obj;          /* the object, if it is complete */
+  unsigned len;
+} mot_result_t;
 
 static mot_conv_t *
 get_mot_conv(packet_info *pinfo)
@@ -982,6 +1310,8 @@ get_mot_conv(packet_info *pinfo)
 
   if (mc == NULL) {
     mc = wmem_new0(wmem_file_scope(), mot_conv_t);
+    mc->headers = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
+    mc->completed = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
     conversation_add_proto_data(conv, proto_mot, mc);
   }
   return mc;
@@ -995,88 +1325,345 @@ mot_reasm_id(unsigned stream, unsigned packet_id, unsigned dgtype, unsigned tid)
 }
 
 static void
-mot_follow_queue(packet_info *pinfo, unsigned tid, mot_part_t part,
-    const uint8_t *data, unsigned len)
+mot_tap_queue(packet_info *pinfo, const mot_dg_t *dg, unsigned stream, unsigned packet_id,
+    mot_part_t part, bool complete, const uint8_t *data, unsigned len, const mot_hdr_info_t *hdr)
 {
-  mot_follow_data_t *fd;
+  mot_tap_data_t *fd = wmem_new(pinfo->pool, mot_tap_data_t);
 
-  if (!have_tap_listener(mot_follow_tap))
-    return;
-  fd = wmem_new(pinfo->pool, mot_follow_data_t);
-  fd->tid = tid;
+  fd->stream = stream;
+  fd->packet_id = packet_id;
+  fd->tid = dg->tid;
   fd->part = part;
+  fd->scrambled = part == MOT_PART_BODY && dg->dgtype == 5;
+  fd->complete = complete;
   fd->data = data;
   fd->len = len;
-  tap_queue_packet(mot_follow_tap, pinfo, fd);
+  fd->hdr = hdr;
+  if (have_tap_listener(mot_follow_tap))
+    tap_queue_packet(mot_follow_tap, pinfo, fd);
+  if (have_tap_listener(mot_eo_tap))
+    tap_queue_packet(mot_eo_tap, pinfo, fd);
 }
 
-/* A complete MOT object (header, body or directory) in this frame. */
+/* Export Objects: an object in a directory, whose body may have been
+ * complete before the directory was. */
+typedef struct {
+  packet_info *pinfo;
+  unsigned stream, packet_id;
+} mot_dir_tap_t;
+
+static void
+mot_dir_tap_entry(void *key _U_, void *value, void *user_data)
+{
+  const mot_dir_entry_t *e = (const mot_dir_entry_t *)value;
+  const mot_dir_tap_t *t = (const mot_dir_tap_t *)user_data;
+  mot_tap_data_t *fd = wmem_new0(t->pinfo->pool, mot_tap_data_t);
+
+  fd->stream = t->stream;
+  fd->packet_id = t->packet_id;
+  fd->tid = e->tid;
+  fd->part = MOT_PART_HEADER;
+  fd->complete = true;
+  fd->data = e->hdr;
+  fd->len = e->hdr_len;
+  fd->hdr = &e->info;
+  tap_queue_packet(mot_eo_tap, t->pinfo, fd);
+}
+
+/* A whole MOT object, that is a complete body with its header if that is
+ * known. Like a reassembled IP datagram, it gets an entry of its own at the
+ * top level of the packet details, and its own tab in the packet bytes. */
+static void
+dissect_body_object(tvbuff_t *obj_tvb, packet_info *pinfo, proto_tree *mot_tree,
+    const mot_dg_t *dg, unsigned stream, unsigned packet_id, const mot_result_t *res)
+{
+  const mot_dir_entry_t *e = res->hdr;
+  const char *name = e ? e->info.name : NULL;
+  fragment_head *head;
+  proto_tree *obj_tree;
+  proto_item *obj_ti, *ti;
+
+  obj_ti = proto_tree_add_item(proto_tree_get_root(mot_tree), hf_object, obj_tvb, 0, res->len, ENC_NA);
+  proto_item_append_text(obj_ti, ", Transport Id: %u, %s%s%u bytes%s", dg->tid,
+      name ? name : "", name ? ", " : "", res->len, dg->dgtype == 5 ? ", scrambled" : "");
+  obj_tree = proto_item_add_subtree(obj_ti, ett_mot_object);
+  ti = proto_tree_add_uint(obj_tree, hf_object_tid, obj_tvb, 0, 0, dg->tid);
+  proto_item_set_generated(ti);
+  if (name != NULL) {
+    ti = proto_tree_add_string(obj_tree, hf_object_name, obj_tvb, 0, 0, name);
+    proto_item_set_generated(ti);
+  }
+  ti = proto_tree_add_uint(obj_tree, hf_object_size, obj_tvb, 0, 0, res->len);
+  proto_item_set_generated(ti);
+  if (e != NULL && e->info.body_size != res->len)
+    expert_add_info_format(pinfo, ti, &ei_mot_body_size,
+        "The MOT body has %u bytes, but its header (frame %u) says %u",
+        res->len, e->frame, e->info.body_size);
+
+  head = fragment_get_reassembled_id(&mot_reassembly_table, pinfo,
+      mot_reasm_id(stream, packet_id, dg->dgtype, dg->tid));
+  if (!(dg->last && dg->segnum == 0) && head != NULL && head->reassembled_in == pinfo->num)
+    show_fragment_seq_tree(head, &mot_frag_items, obj_tree, pinfo, obj_tvb, &ti);
+
+  if (e != NULL) {
+    const char *title = res->hdr_from_dir ? "MOT Header (from directory)" : "MOT Header";
+    tvbuff_t *hdr_tvb = tvb_new_child_real_data(obj_tvb, e->hdr, e->hdr_len, e->hdr_len);
+
+    add_new_data_source(pinfo, hdr_tvb, title);
+    ti = proto_tree_add_uint(obj_tree, res->hdr_from_dir ? hf_from_directory : hf_header_in,
+        obj_tvb, 0, 0, e->frame);
+    proto_item_set_generated(ti);
+    dissect_mot_header(hdr_tvb, pinfo, obj_tree, 0, e->hdr_len, title);
+    if (res->hdr_from_dir)
+      mot_tap_queue(pinfo, dg, stream, packet_id, MOT_PART_HEADER, true,
+          e->hdr, e->hdr_len, &e->info);
+  }
+  proto_tree_add_item(obj_tree, hf_body, obj_tvb, 0, res->len, ENC_NA);
+  mot_tap_queue(pinfo, dg, stream, packet_id, MOT_PART_BODY, true,
+      res->obj, res->len, e ? &e->info : NULL);
+
+  col_append_fstr(pinfo->cinfo, COL_INFO, " [Reassembled MOT object tid %u, %s%s%u bytes]",
+      dg->tid, name ? name : "", name ? ", " : "", res->len);
+}
+
+/* A complete MOT header, body or directory in this frame. */
 static void
 dissect_mot_object(tvbuff_t *obj_tvb, packet_info *pinfo, proto_tree *mot_tree,
-    const mot_dg_t *dg, unsigned stream, unsigned packet_id, uint32_t id)
+    const mot_dg_t *dg, unsigned stream, unsigned packet_id, const mot_result_t *res)
 {
-  unsigned len = tvb_captured_length(obj_tvb);
-  const uint8_t *obj = (const uint8_t *)tvb_memdup(pinfo->pool, obj_tvb, 0, len);
+  const mot_dir_entry_t *e = res->hdr;
   const char *name = NULL;
 
   switch (dg->dgtype) {
     case 3:
-      name = dissect_mot_header(obj_tvb, pinfo, mot_tree, 0, len, "MOT Header");
-      mot_follow_queue(pinfo, dg->tid, MOT_PART_HEADER, obj, len);
+      name = dissect_mot_header(obj_tvb, pinfo, mot_tree, 0, res->len, "MOT Header");
+      mot_tap_queue(pinfo, dg, stream, packet_id, MOT_PART_HEADER, true,
+          res->obj, res->len, e ? &e->info : NULL);
       break;
 
     case 4:
-    case 5: {
-      /* In directory mode the header is in the directory. Take it from the
-       * last directory complete before this body, as a receiver would. */
-      const mot_dir_entry_t *e;
-
-      if (!PINFO_FD_VISITED(pinfo)) {
-        mot_conv_t *mc = get_mot_conv(pinfo);
-        wmem_map_t *dir = mc->dir[stream][packet_id];
-        e = dir ? (const mot_dir_entry_t *)wmem_map_lookup(dir, GUINT_TO_POINTER(dg->tid)) : NULL;
-        if (e != NULL)
-          p_add_proto_data(wmem_file_scope(), pinfo, proto_mot, id, (void *)e);
-      } else {
-        e = (const mot_dir_entry_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_mot, id);
-      }
-      if (e != NULL) {
-        tvbuff_t *hdr_tvb = tvb_new_child_real_data(obj_tvb, e->hdr, e->hdr_len, e->hdr_len);
-        proto_item *fi;
-
-        add_new_data_source(pinfo, hdr_tvb, "MOT Header (from directory)");
-        fi = proto_tree_add_uint(mot_tree, hf_from_directory, obj_tvb, 0, 0, e->dir_frame);
-        proto_item_set_generated(fi);
-        name = dissect_mot_header(hdr_tvb, pinfo, mot_tree, 0, e->hdr_len, "MOT Header (from directory)");
-        mot_follow_queue(pinfo, dg->tid, MOT_PART_HEADER, e->hdr, e->hdr_len);
-      }
-      if (len > 0)
-        proto_tree_add_item(mot_tree, hf_body, obj_tvb, 0, len, ENC_NA);
-      mot_follow_queue(pinfo, dg->tid, MOT_PART_BODY, obj, len);
-      break;
-    }
+    case 5:
+      dissect_body_object(obj_tvb, pinfo, mot_tree, dg, stream, packet_id, res);
+      return;
 
     case 6:
       dissect_directory(obj_tvb, pinfo, mot_tree, true);
-      if (!PINFO_FD_VISITED(pinfo)) {
-        wmem_map_t *dir = mot_directory_entries(obj_tvb, pinfo);
-        if (dir != NULL)
-          get_mot_conv(pinfo)->dir[stream][packet_id] = dir;
+      mot_tap_queue(pinfo, dg, stream, packet_id, MOT_PART_DIRECTORY, true,
+          res->obj, res->len, NULL);
+      if (res->dir != NULL && have_tap_listener(mot_eo_tap)) {
+        mot_dir_tap_t t = { pinfo, stream, packet_id };
+        wmem_map_foreach(res->dir, mot_dir_tap_entry, &t);
       }
-      mot_follow_queue(pinfo, dg->tid, MOT_PART_DIRECTORY, obj, len);
       break;
 
     case 7:
-      if (len > 0)
-        proto_tree_add_item(mot_tree, hf_compressed_dir, obj_tvb, 0, len, ENC_NA);
-      mot_follow_queue(pinfo, dg->tid, MOT_PART_DIRECTORY, obj, len);
+      proto_tree_add_item(mot_tree, hf_compressed_dir, obj_tvb, 0, res->len, ENC_NA);
+      mot_tap_queue(pinfo, dg, stream, packet_id, MOT_PART_DIRECTORY, true,
+          res->obj, res->len, NULL);
       break;
   }
 
   if (name != NULL)
-    col_append_fstr(pinfo->cinfo, COL_INFO, " [%u bytes, %s]", len, name);
+    col_append_fstr(pinfo->cinfo, COL_INFO, " [%u bytes, %s]", res->len, name);
   else
-    col_append_fstr(pinfo->cinfo, COL_INFO, " [%u bytes]", len);
+    col_append_fstr(pinfo->cinfo, COL_INFO, " [%u bytes]", res->len);
+}
+
+/* An object that is not complete: hand the listeners what is there from its
+ * start up to the first missing segment. */
+static void
+tap_partial_object(const fragment_head *head, packet_info *pinfo, const mot_dg_t *dg,
+    unsigned stream, unsigned packet_id, const mot_result_t *res)
+{
+  const fragment_item *f;
+  unsigned next = 0, len = 0;
+  uint8_t *data;
+
+  if (head == NULL || dg->dgtype == 3 ||
+      !(have_tap_listener(mot_follow_tap) || have_tap_listener(mot_eo_tap)))
+    return;
+  /* the list is sorted by segment number, with repeats */
+  for (f = head->next; f != NULL && f->offset <= next; f = f->next) {
+    if (f->offset == next && f->tvb_data != NULL) {
+      len += f->len;
+      next++;
+    }
+  }
+  if (len == 0)
+    return;
+  data = (uint8_t *)wmem_alloc(pinfo->pool, len);
+  next = len = 0;
+  for (f = head->next; f != NULL && f->offset <= next; f = f->next) {
+    if (f->offset == next && f->tvb_data != NULL) {
+      tvb_memcpy(f->tvb_data, data + len, 0, f->len);
+      len += f->len;
+      next++;
+    }
+  }
+  mot_tap_queue(pinfo, dg, stream, packet_id,
+      dg->dgtype >= 6 ? MOT_PART_DIRECTORY : MOT_PART_BODY, false, data, len,
+      res->hdr ? &res->hdr->info : NULL);
+}
+
+/* First pass: does this segment contradict the ones collected so far? Then
+ * those are left over from another object with the same transport id. */
+static bool
+segment_conflicts(const fragment_head *head, tvbuff_t *seg_tvb, const mot_dg_t *dg)
+{
+  const fragment_item *f;
+
+  if (head->flags & FD_DATALEN_SET) {
+    /* datalen: number of the last segment */
+    if (dg->segnum > head->datalen || dg->last != (dg->segnum == head->datalen))
+      return true;
+  }
+  for (f = head->next; f != NULL; f = f->next) {
+    if (dg->last && f->offset > dg->segnum)
+      return true;
+    if (f->offset == dg->segnum && f->tvb_data != NULL &&
+        (f->len != dg->data_len || (f->len > 0 &&
+          memcmp(tvb_get_ptr(f->tvb_data, 0, f->len), tvb_get_ptr(seg_tvb, 0, f->len), f->len) != 0)))
+      return true;
+  }
+  return false;
+}
+
+/* First pass: add the segment to its object. Segments of one object may
+ * come in any order (a carousel can be picked up anywhere) and be repeated. */
+static mot_result_t *
+add_mot_segment(tvbuff_t *seg_tvb, packet_info *pinfo, const mot_dg_t *dg,
+    unsigned stream, unsigned packet_id, uint32_t id)
+{
+  mot_conv_t *mc = get_mot_conv(pinfo);
+  mot_result_t *res = wmem_new0(wmem_file_scope(), mot_result_t);
+  fragment_head *head = fragment_get(&mot_reassembly_table, pinfo, id, NULL);
+  mot_completed_t *done = (mot_completed_t *)wmem_map_lookup(mc->completed, GUINT_TO_POINTER(id));
+  tvbuff_t *obj_tvb = NULL;
+  bool single = dg->last && dg->segnum == 0;
+
+  if (dg->dgtype == 4 || dg->dgtype == 5) {
+    /* In directory mode the header is in the directory. Take it from the
+     * last directory complete before this body, as a receiver would. */
+    wmem_map_t *dir = mc->dir[stream][packet_id];
+
+    if (dir != NULL)
+      res->hdr = (const mot_dir_entry_t *)wmem_map_lookup(dir, GUINT_TO_POINTER(dg->tid));
+    res->hdr_from_dir = res->hdr != NULL;
+    if (res->hdr == NULL)
+      res->hdr = (const mot_dir_entry_t *)wmem_map_lookup(mc->headers,
+          GUINT_TO_POINTER(mot_reasm_id(stream, packet_id, 3, dg->tid)));
+  }
+
+  if (done != NULL) {
+    /* Data groups are often sent several times in a row. Repeats of the one
+     * that completed the object must not start it anew: that would leave a
+     * stale segment behind for the next object with this transport id. */
+    if (head == NULL && done->segnum == dg->segnum && done->len == dg->data_len &&
+        tvb_memeql(seg_tvb, 0, done->data, done->len) == 0) {
+      res->repeat_of = done->frame;
+      return res;
+    }
+    wmem_map_remove(mc->completed, GUINT_TO_POINTER(id));
+  }
+
+  if (head != NULL && (single || segment_conflicts(head, seg_tvb, dg))) {
+    tvbuff_t *old = fragment_delete(&mot_reassembly_table, pinfo, id, NULL);
+    if (old != NULL)
+      tvb_free(old);
+  }
+
+  if (single) {
+    obj_tvb = seg_tvb;   /* nothing to reassemble */
+  } else {
+    head = fragment_add_seq_check(&mot_reassembly_table, seg_tvb, 0, pinfo,
+        id, NULL, dg->segnum, dg->data_len, !dg->last);
+    if (head != NULL && head->tvb_data != NULL)
+      obj_tvb = head->tvb_data;
+  }
+  if (obj_tvb == NULL)
+    return res;
+
+  res->complete = true;
+  res->len = tvb_captured_length(obj_tvb);
+  res->obj = (const uint8_t *)tvb_memdup(wmem_file_scope(), obj_tvb, 0, res->len);
+  if (!single) {
+    done = wmem_new(wmem_file_scope(), mot_completed_t);
+    done->segnum = dg->segnum;
+    done->len = dg->data_len;
+    done->data = (const uint8_t *)tvb_memdup(wmem_file_scope(), seg_tvb, 0, dg->data_len);
+    done->frame = pinfo->num;
+    wmem_map_insert(mc->completed, GUINT_TO_POINTER(id), done);
+  }
+  if (dg->dgtype == 3 && res->len >= 7) {
+    mot_dir_entry_t *e = mot_keep_header(obj_tvb, pinfo, 0, res->len, dg->tid);
+    wmem_map_insert(mc->headers, GUINT_TO_POINTER(id), e);
+    res->hdr = e;
+  } else if (dg->dgtype == 6) {
+    res->dir = mot_directory_entries(obj_tvb, pinfo);
+    if (res->dir != NULL)
+      mc->dir[stream][packet_id] = res->dir;
+  }
+  return res;
+}
+
+/* Reassemble the object this segment belongs to, and dissect it in the
+ * frame that completes it. */
+static void
+reassemble_mot_segment(tvbuff_t *seg_tvb, packet_info *pinfo, proto_tree *mot_tree,
+    const mot_dg_t *dg, unsigned stream, unsigned packet_id)
+{
+  uint32_t id = mot_reasm_id(stream, packet_id, dg->dgtype, dg->tid);
+  bool single = dg->last && dg->segnum == 0;
+  unsigned n = GPOINTER_TO_UINT(p_get_proto_data(pinfo->pool, pinfo, proto_mot, MOT_KEY_DG_COUNT));
+  const mot_result_t *res;
+  fragment_head *head;
+  proto_item *ti;
+
+  /* A frame can hold several segments of one object, so the results are
+   * kept by the position of the data group in the frame. */
+  p_set_proto_data(pinfo->pool, pinfo, proto_mot, MOT_KEY_DG_COUNT, GUINT_TO_POINTER(n + 1));
+  if (!PINFO_FD_VISITED(pinfo)) {
+    res = add_mot_segment(seg_tvb, pinfo, dg, stream, packet_id, id);
+    p_add_proto_data(wmem_file_scope(), pinfo, proto_mot, MOT_KEY_RESULT + n, (void *)res);
+  } else {
+    res = (const mot_result_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_mot, MOT_KEY_RESULT + n);
+    if (res == NULL)
+      return;
+  }
+
+  if (res->repeat_of != 0) {
+    ti = proto_tree_add_uint(mot_tree, hf_repeat_of, seg_tvb, 0, 0, res->repeat_of);
+    proto_item_set_generated(ti);
+    return;
+  }
+
+  head = single ? NULL : fragment_get_reassembled_id(&mot_reassembly_table, pinfo, id);
+  if (res->complete) {
+    tvbuff_t *obj_tvb = seg_tvb;
+
+    if (dg->dgtype == 4 || dg->dgtype == 5) {
+      obj_tvb = tvb_new_child_real_data(seg_tvb, res->obj, res->len, res->len);
+      add_new_data_source(pinfo, obj_tvb,
+          wmem_strdup_printf(pinfo->pool, "Reassembled MOT object %u", dg->tid));
+    } else if (!single) {
+      obj_tvb = tvb_new_child_real_data(seg_tvb, res->obj, res->len, res->len);
+      add_new_data_source(pinfo, obj_tvb, val_to_str_const(dg->dgtype, dg_type_vals, "MOT object"));
+      if (head != NULL && head->reassembled_in == pinfo->num)
+        show_fragment_seq_tree(head, &mot_frag_items, mot_tree, pinfo, obj_tvb, &ti);
+    }
+    dissect_mot_object(obj_tvb, pinfo, mot_tree, dg, stream, packet_id, res);
+    return;
+  }
+
+  if (head != NULL) {
+    ti = proto_tree_add_uint(mot_tree, hf_mot_reassembled_in, seg_tvb, 0, 0, head->reassembled_in);
+    proto_item_set_generated(ti);
+  } else {
+    tap_partial_object(fragment_get(&mot_reassembly_table, pinfo, id, NULL),
+        pinfo, dg, stream, packet_id, res);
+  }
+  if (dg->dgtype == 6 && dg->segnum == 0)
+    dissect_directory(seg_tvb, pinfo, mot_tree, false);
 }
 
 static bool
@@ -1158,15 +1745,9 @@ dissect_mot(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
     proto_item_set_generated(ci);
   }
 
-  /* Reassemble the object. Segments of one object may come in any order
-   * (a carousel can be picked up anywhere) and be repeated. */
   {
     const drm_msc_ctx_t *ctx = (const drm_msc_ctx_t *)data;
     unsigned stream = 0, packet_id = 0;
-    uint32_t id;
-    fragment_head *fd_head;
-    tvbuff_t *obj_tvb;
-    bool save_fragmented = pinfo->fragmented;
 
     if (ctx != NULL) {
       if (ctx->stream >= 0 && ctx->stream <= 3)
@@ -1174,20 +1755,7 @@ dissect_mot(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
       if (ctx->packet_id >= 0 && ctx->packet_id <= 3)
         packet_id = (unsigned)ctx->packet_id;
     }
-    id = mot_reasm_id(stream, packet_id, dg.dgtype, dg.tid);
-
-    pinfo->fragmented = true;
-    fd_head = fragment_add_seq_check(&mot_reassembly_table, seg_tvb, 0, pinfo,
-        id, NULL, dg.segnum, dg.data_len, !dg.last);
-    obj_tvb = process_reassembled_data(seg_tvb, 0, pinfo,
-        val_to_str_const(dg.dgtype, dg_type_vals, "MOT object"),
-        fd_head, &mot_frag_items, NULL, mot_tree);
-    pinfo->fragmented = save_fragmented;
-
-    if (obj_tvb != NULL)
-      dissect_mot_object(obj_tvb, pinfo, mot_tree, &dg, stream, packet_id, id);
-    else if (dg.dgtype == 6 && dg.segnum == 0)
-      dissect_directory(seg_tvb, pinfo, mot_tree, false);
+    reassemble_mot_segment(seg_tvb, pinfo, mot_tree, &dg, stream, packet_id);
   }
   return true;
 }

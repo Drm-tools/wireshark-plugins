@@ -44,6 +44,41 @@ argument, giving the stream number and what the SDC said about it. The
 `drm-packet-mode` list gets the same, with `packet_id` set to the packet id
 of the data unit (it is -1 everywhere else).
 
+## Reassembled MOT objects
+
+The frame that completes an object has an entry **Reassembled MOT object**
+at the top level of the packet details, much as a reassembled IP datagram
+has: transport id, name, size, the list of segments with links to their
+frames, the MOT header and the whole body. The body also has its own tab
+in the packet bytes, "Reassembled MOT object" and the transport id.
+
+| Display filter | Shows |
+|---|---|
+| `mot.object` | only frames in which an object was completed |
+| `mot.object.tid == 56878` | the same, for one transport id |
+| `mot.object.name == "bce.jpg"` | the same, by name |
+
+`mot.object.size` is the size of the body. A carousel that sends a whole
+object again completes it again, so it can show more than once. An object
+of a single segment counts too; one that is not complete does not.
+
+## Saving MOT objects as files
+
+**File → Export Objects → MOT…** lists the MOT bodies in the capture (the
+pictures of a slideshow, for example) under the name in their MOT header,
+with a preview, and saves them. With TShark:
+
+```sh
+tshark -q -r capture.pcap --export-objects mot,output_dir
+```
+
+- Each version of an object is listed once, however often it is repeated.
+- An object that is not complete is saved up to its first missing segment,
+  as `name.incomplete.jpg`; the Hostname column says how much of it is
+  there. An object whose first segment is missing is not listed.
+- An object without a header is named `mot_` and its transport id.
+- Directories and scrambled bodies are not listed.
+
 ## Following MOT objects
 
 The MOT plugin reassembles each MOT object (header, body or directory)
@@ -55,7 +90,7 @@ transport id, much as Follow HTTP Stream shows a request and its response:
   one of the packets and choose Analyze → Follow → MOT Stream (or Follow →
   MOT Stream in the packet list's context menu). The MOT header is shown
   as the client side (red), the body as the server side (blue). To save the
-  object itself, pick the direction that starts with "MOT body", Show as
+  object itself, use Export Objects, or pick the direction that starts with "MOT body", Show as
   "Raw", and Save as….
 - **TShark**: `tshark -r capture.pcap -q -z follow,mot,raw,4661` (or
   `ascii`, `hex`, `yaml`, …): the header lines come first, the body lines
@@ -64,7 +99,9 @@ transport id, much as Follow HTTP Stream shows a request and its response:
 What the stream holds:
 
 - Each version of the header and of the body once, in the order they were
-  complete. A carousel repeat of the same bytes is left out; an object that
+  complete. Of an object that is not complete, the part before the first
+  missing segment, with "(incomplete)" in the name of that side. A
+  carousel repeat of the same bytes is left out; an object that
   changes under the same transport id shows each version.
 - In header mode the header is the reassembled MOT header (data group
   type 3). In directory mode it is the object's entry in the last MOT
@@ -82,7 +119,9 @@ What the stream holds:
 Useful fields: `mot.tid` (every data group), `mot.reassembled.in` (where
 the object is complete), `mot.body`, `mot.header.content_name`,
 `mot.header.content_type`, `mot.dir.entry.tid` and
-`mot.header.from_directory` (the directory a header was taken from).
+`mot.header.from_directory` (the directory a header was taken from),
+`mot.repeat_of` (a repeat of the segment that completed the object) and
+`mot.body_size_mismatch` (the body is not as long as its header says).
 
 ## Requirements
 
@@ -243,6 +282,11 @@ with Wireshark 4.7.3 on Manjaro (built with GNU Make rather than Ninja).
   a transport id's header and body; new field `mot.tid`. The packet mode
   dissector passes the packet id to its sub-dissectors
   (`drm_msc_ctx_t.packet_id`).
+
+- 2026: MOT bodies can be saved with Export Objects; an object cut off by
+  the end of the capture is no longer dropped; repeated data groups no
+  longer leave stale segments behind for the next object with the same
+  transport id. Checked against `RTLwithSlideshow_ModeB_10kHz.pcap`.
 
 ## Disclaimer
 

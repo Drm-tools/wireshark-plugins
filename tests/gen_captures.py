@@ -34,6 +34,12 @@ Usage: gen_captures.py OUTDIR
                    id, and an object in directory mode whose body is
                    complete once before and once after the directory.
                    mot_TID.expect hold the follow output (raw, data lines)
+  mot_repeat.pcap  MOT the way broadcasters send it: every data group three
+                   times in a row, three headers in one frame, a padding
+                   packet id in between. An object whose start was missed,
+                   a complete one, one whose transport id is then used again
+                   for another object, and one cut off by the end of the
+                   capture. export/ holds the files Export Objects must give
 """
 import struct, sys, os
 
@@ -436,24 +442,8 @@ def rscimisc():
             af(ptr('RSCI', 3, 2) + tag('dlfc', b'\0\0\0\5') + tag('rpro', b'A'), 5),
             af(ptr('RSCI', 3, 1) + tag('dlfc', b'\0\0\0\6') + tag('rpro', b'A'), 6)]
 
-def mot():
-    plen, ppf = 40, 4                       # packet length, packets per frame
-    body1 = b''.join(b'Header mode object, line %02d.\n' % i for i in range(8))
-    hdr1 = mot_header(len(body1), 1, 0, 'news.txt')
-    body1b = b'Same transport id, other packet id.\n' * 2
-    body2 = b'Directory mode object body.\n' * 3
-    hdr2 = mot_header(len(body2), 1, 0, 'dir \u00e4.txt')
-    directory = mot_directory([(0x1236, hdr2)], 40)
-    B1 = mot_segments(4, 0x1235, body1, 50)
-    H1 = mot_segments(3, 0x1235, hdr1, 50)
-    B1b = mot_segments(4, 0x1235, body1b, 40)
-    B2 = mot_segments(4, 0x1236, body2, 40)
-    D = mot_segments(6, 0x0002, directory, 30)
-    assert len(B1) == 5 and len(B1b) == 2 and len(D) >= 2
-    dus = [(0, B1[3]), (0, B1[4]), (0, H1[0]), (0, B1[0]), (0, B1[1]),
-           (1, B1b[0]), (0, B1[2]), (1, B1b[1]),
-           (0, H1[0])] + [(0, d) for d in B1] + \
-          [(0, d) for d in B2] + [(0, d) for d in D] + [(0, d) for d in B2]
+def mot_frames(dus, plen, ppf):
+    """MDI frames with the data units (packet id, data) in stream 1."""
     packets, ci = [], {0: 0, 1: 0}
     for pid, du in dus:
         pp = pm_split(du, pid, plen, ci[pid])
@@ -475,11 +465,55 @@ def mot():
         t += tag('robm', b'\x01') + tag('str0', bytes(200))
         t += tag('str1', b''.join(packets[i * ppf:(i + 1) * ppf]))
         pk.append(af(t, i))
+    return pk
+
+def mot():
+    plen, ppf = 40, 4                       # packet length, packets per frame
+    body1 = b''.join(b'Header mode object, line %02d.\n' % i for i in range(8))
+    hdr1 = mot_header(len(body1), 1, 0, 'news.txt')
+    body1b = b'Same transport id, other packet id.\n' * 2
+    body2 = b'Directory mode object body.\n' * 3
+    hdr2 = mot_header(len(body2), 1, 0, 'dir \u00e4.txt')
+    directory = mot_directory([(0x1236, hdr2)], 40)
+    B1 = mot_segments(4, 0x1235, body1, 50)
+    H1 = mot_segments(3, 0x1235, hdr1, 50)
+    B1b = mot_segments(4, 0x1235, body1b, 40)
+    B2 = mot_segments(4, 0x1236, body2, 40)
+    D = mot_segments(6, 0x0002, directory, 30)
+    assert len(B1) == 5 and len(B1b) == 2 and len(D) >= 2
+    dus = [(0, B1[3]), (0, B1[4]), (0, H1[0]), (0, B1[0]), (0, B1[1]),
+           (1, B1b[0]), (0, B1[2]), (1, B1b[1]),
+           (0, H1[0])] + [(0, d) for d in B1] + \
+          [(0, d) for d in B2] + [(0, d) for d in D] + [(0, d) for d in B2]
+    pk = mot_frames(dus, plen, ppf)
     # tshark -z follow,mot,raw,TID: header lines, then body lines after a tab
     MOT_EXPECT[0x1235] = [hdr1.hex(), '\t' + body1.hex(), '\t' + body1b.hex()]
     MOT_EXPECT[0x1236] = [hdr2.hex(), '\t' + body2.hex()]
     MOT_EXPECT[0x0002] = ['\t' + directory.hex()]
     return pk
+
+MOT_FILES = {}
+
+def mot_repeat():
+    def rep(dgs):
+        return [(0, d) for d in dgs for _ in range(3)]
+    def text(what, n):
+        return b''.join(b'%02d %s\n' % (i, what) for i in range(n))
+    size = 50
+    missed, whole = text(b'Start missed', 9), text(b'Complete object', 9)
+    # the same length, so that only the contents tell their segments apart
+    first, second = text(b'The id is used by first', 9), text(b'The id is used by other', 9)
+    cut = text(b'Cut off by the end', 12)
+    dus = rep(mot_segments(4, 0x2001, missed, size)[-2:])
+    for tid, body, name in [(0x2002, whole, 'whole.txt'), (0x2003, first, 'first.txt'),
+                            (0x2003, second, 'second.txt')]:
+        dus += rep(mot_segments(3, tid, mot_header(len(body), 1, 0, name), size))
+        dus += rep(mot_segments(4, tid, body, size))
+        MOT_FILES[name] = body
+    dus += rep(mot_segments(3, 0x2004, mot_header(len(cut), 1, 0, 'cut.txt'), size))
+    dus += rep(mot_segments(4, 0x2004, cut, size)[:3])
+    MOT_FILES['cut.incomplete.txt'] = cut[:3 * size]
+    return mot_frames(dus, 80, 4)
 
 if __name__ == '__main__':
     out = sys.argv[1]
@@ -490,8 +524,13 @@ if __name__ == '__main__':
                      ('sdcmisc', sdcmisc),
                      ('rsci_long', lambda: rsci_interleave(0)),
                      ('rsci_short', lambda: rsci_interleave(1)),
-                     ('rscimisc', rscimisc), ('mot', mot)]:
+                     ('rscimisc', rscimisc), ('mot', mot),
+                     ('mot_repeat', mot_repeat)]:
         pcap(os.path.join(out, name + '.pcap'), fn())
     for tid, lines in MOT_EXPECT.items():
         with open(os.path.join(out, 'mot_%u.expect' % tid), 'w') as f:
             f.write(''.join(l + '\n' for l in sorted(lines)))
+    os.makedirs(os.path.join(out, 'export'), exist_ok=True)
+    for name, data in MOT_FILES.items():
+        with open(os.path.join(out, 'export', name), 'wb') as f:
+            f.write(data)
