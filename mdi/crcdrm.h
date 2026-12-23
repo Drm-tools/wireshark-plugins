@@ -12,7 +12,7 @@
 #ifndef _CRCDRM_H
 #define _CRCDRM_H
 
-#include <cstdint>
+#include <stdint.h>
 
 /* Bit-by-bit CRC as used by DRM FAC (8 bit, poly 0x11d) and
  * SDC / packet mode (16 bit, poly 0x11021). */
