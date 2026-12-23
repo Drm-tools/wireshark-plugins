@@ -16,7 +16,7 @@
 
 #include "crcdrm.h"
 
-unsigned long crc_drm(const unsigned char *data, size_t bytesize,
+unsigned long crc_drm(const uint8_t *data, size_t bytesize,
 	unsigned short num_crc_bits, unsigned long crc_gen, int invert)
 {
 	unsigned long crc_holder, ones, i, msb, databit;
