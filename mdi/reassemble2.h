@@ -9,33 +9,38 @@
  *
  ******************************************************************************
  *
- * This program is free software; you can redistribute it and/or modify it under
- * the terms of the GNU General Public License as published by the Free Software
- * Foundation; either version 2 of the License, or (at your option) any later
- * version.
- *
- * This program is distributed in the hope that it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
- * FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
- * details.
- *
- * You should have received a copy of the GNU General Public License along with
- * this program; if not, write to the Free Software Foundation, Inc.,
- * 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
+ * SPDX-License-Identifier: GPL-2.0-or-later
  *
 \******************************************************************************/
 
 #ifndef REASSEMBLE2_H_INCLUDED
 #define REASSEMBLE2_H_INCLUDED
 
+#include <stdbool.h>
+
+/* Upper bounds on one reassembled object. A DRM packet mode data unit is
+ * at most 8215 bytes (ES 201 980); these leave room but stop a crafted
+ * capture from growing an object without limit. */
+#define REASSEMBLER_MAX_SEGMENTS 16384
+#define REASSEMBLER_MAX_SIZE     65536
+
 typedef struct _reassembler* reassembler;
 
-reassembler reassembler_new();
+reassembler reassembler_new(void);
 void reassembler_delete(reassembler r);
-int reassembler_ready(reassembler r);
-void reassembler_add_segment(reassembler r, 
-            const void* data, int size, int seg, int last);
-int reassembler_reassembled_size(reassembler r);
-int reassembler_reassemble(reassembler r, void* data_out, int max_size);
+bool reassembler_ready(reassembler r);
+
+/* Store a copy of segment number seg. Segments may arrive in any order and
+ * may have different sizes. Returns false, and ignores the segment, when it
+ * would exceed the limits above or lies beyond the last segment. */
+bool reassembler_add_segment(reassembler r,
+            const void* data, unsigned size, unsigned seg, bool last);
+
+/* Total size of the object; only meaningful once reassembler_ready(). */
+unsigned reassembler_reassembled_size(reassembler r);
+
+/* Copy the object to data_out. Returns the number of bytes written, or 0
+ * when the object is not complete or does not fit in max_size. */
+unsigned reassembler_reassemble(reassembler r, void* data_out, unsigned max_size);
 
 #endif
