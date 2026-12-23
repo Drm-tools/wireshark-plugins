@@ -28,6 +28,8 @@
 #include <epan/exceptions.h>
 #include <epan/show_exception.h>
 #include <string.h>
+#include <time.h>
+#include "../wireshark-compat.h"
 #include "packet-drm-di.h"
 #include "drm-data.h"
 
@@ -45,6 +47,7 @@ WS_DLL_PUBLIC uint32_t plugin_describe(void);
 static dissector_table_t di_dissector_table;
 
 int proto_drm_di = -1;
+int hf_drm_text = -1;
 
 static dissector_handle_t di_handle;
 static dissector_handle_t fac_handle;

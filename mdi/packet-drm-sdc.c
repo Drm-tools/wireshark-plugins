@@ -1436,6 +1436,22 @@ dissect_sdci(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_
   return tvb_captured_length(tvb);
 }
 
+DRM_DISSECTOR_ADAPTER(dissect_sdc)
+DRM_DISSECTOR_ADAPTER(dissect_sdci)
+DRM_DISSECTOR_ADAPTER(dissect_type0)
+DRM_DISSECTOR_ADAPTER(dissect_type1)
+DRM_DISSECTOR_ADAPTER(dissect_type2)
+DRM_DISSECTOR_ADAPTER(dissect_type3)
+DRM_DISSECTOR_ADAPTER(dissect_type4)
+DRM_DISSECTOR_ADAPTER(dissect_type5)
+DRM_DISSECTOR_ADAPTER(dissect_type6)
+DRM_DISSECTOR_ADAPTER(dissect_type7)
+DRM_DISSECTOR_ADAPTER(dissect_type8)
+DRM_DISSECTOR_ADAPTER(dissect_type9)
+DRM_DISSECTOR_ADAPTER(dissect_type10)
+DRM_DISSECTOR_ADAPTER(dissect_type11)
+DRM_DISSECTOR_ADAPTER(dissect_type12)
+
 void
 register_sdc_dissectors(int proto _U_)
 {
