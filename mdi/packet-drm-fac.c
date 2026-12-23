@@ -491,11 +491,11 @@ dissect_fac(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
     uint8_t *buf = (uint8_t *)tvb_memdup(pinfo->pool, tvb, 0, 14);
     buf[13] &= 0xf0;
     crc_rx = (uint8_t)(((tvb_get_uint8(tvb, 13) & 0x0f) << 4) | (tvb_get_uint8(tvb, 14) >> 4));
-    crc_ok = crc_drm((const char *)buf, 14, 8, 0x11d, 1) == crc_rx;
+    crc_ok = crc_drm(buf, 14, 8, 0x11d, 1) == crc_rx;
     crc_bit = 108;
   } else {
     crc_buf = tvb_memdup(pinfo->pool, tvb, 0, len);
-    crc_ok = crc_drm((const char *)crc_buf, len, 8, 0x11d, 1) == 0x3b;
+    crc_ok = crc_drm(crc_buf, len, 8, 0x11d, 1) == 0x3b;
     crc_bit = (len - 1) * 8;
   }
 

@@ -1098,7 +1098,7 @@ parse_data_group(tvbuff_t *tvb, packet_info *pinfo, mot_dg_t *dg)
   if (dg->crcflag) {
     /* CRC over the whole data group (CCITT, inverted, as DRM packets) */
     const uint8_t *buf = (const uint8_t *)tvb_memdup(pinfo->pool, tvb, 0, len);
-    return crc_drm((const char *)buf, len, 16, 0x11021, 1) == 0xe2f0;
+    return crc_drm(buf, len, 16, 0x11021, 1) == 0xe2f0;
   }
   /* no CRC to go by: the segment size must match */
   return dg->seg_size == dg->data_len;

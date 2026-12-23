@@ -657,7 +657,7 @@ dissect_sdc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
   /* Check the CRC first: a corrupt SDC block is still shown, but must not
    * change how the rest of the capture decodes. */
   crc_buf = tvb_memdup(pinfo->pool, tvb, 0, len);
-  crc_ok = crc_drm((const char *)crc_buf, len, 16, 0x11021, 1) == 0xe2f0;
+  crc_ok = crc_drm(crc_buf, len, 16, 0x11021, 1) == 0xe2f0;
   if (crc_ok)
     sdc_check_mux_desc(tvb, pinfo, crcp);
 

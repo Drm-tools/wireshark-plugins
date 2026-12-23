@@ -286,7 +286,7 @@ dissect_one_packet(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
   tvbuff_t *new_tvb = NULL;
   const unsigned len = tvb_captured_length(tvb);
   const uint8_t *crc_buf = tvb_memdup(pinfo->pool, tvb, 0, len);
-  bool crc_ok = crc_drm((const char *)crc_buf, len, 16, 0x11021, 1) == 0xe2f0;
+  bool crc_ok = crc_drm(crc_buf, len, 16, 0x11021, 1) == 0xe2f0;
   pm_result_t *res = NULL;
 
   if (ppi) {
